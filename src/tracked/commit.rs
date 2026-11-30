@@ -1,7 +1,7 @@
 //! Turning a scan of the image into git commits. The same code produces
 //! the **base** commit `create` writes (parented on HEAD-at-create) and
 //! every **head** commit of a snapshot; the only differences are the
-//! parent and the target ref.
+//! parent, the eol reference tree and the target ref.
 //!
 //! Content never passes through memory unbounded: regular files stream
 //! from the image reader through the [`crate::host::git::ExactLen`] framing
@@ -85,6 +85,29 @@ pub struct BaseOutcome {
     /// Human-readable notes: incompatible names, nested repositories,
     /// carried-forward paths, high-risk changes.
     pub notes: Vec<String>,
+}
+
+/// The revisions and target ref of one commit run.
+///
+/// `parent` drives the commit (`from`), the parent tree used for planning,
+/// carry-forward and the high-risk diff. `eol_reference` is the fixed tree
+/// git's CRLF exception is read from: `base^` (HEAD at create) for a
+/// snapshot, and the same rev as `parent` for the base commit. They must
+/// stay separate so a snapshot's eol rules do not drift with the previous
+/// head.
+pub struct CommitRequest {
+    pub parent: Option<String>,
+    pub eol_reference: Option<String>,
+    pub reference: String,
+    pub message: String,
+}
+
+/// What a commit run produced: the new commit and the scans it read. The
+/// scans carry the per-inode stability fields the publication gate
+/// re-reads before publishing a snapshot.
+pub struct CommitArtifact {
+    pub commit: String,
+    pub scans: Vec<MappingScan>,
 }
 
 /// One entry bound for the commit, after ignore filtering.
@@ -353,10 +376,10 @@ pub fn write_base_refs(
             &mut notes,
         ) {
             Ok(base) => {
-                started.push((root.clone(), base.clone()));
+                started.push((root.clone(), base.commit.clone()));
                 bases.push(RepoBase {
                     root,
-                    base_commit: base,
+                    base_commit: base.commit,
                 });
             }
             Err(error) => {
@@ -404,7 +427,16 @@ fn rollback(
     error
 }
 
-/// One repository's base commit. Returns the commit SHA.
+/// The comma-separated image targets in a commit message.
+fn mapping_targets(mappings: &[&Mapping]) -> String {
+    mappings
+        .iter()
+        .map(|mapping| mapping.image.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One repository's base commit.
 fn write_repo_base(
     reader: &ImageReader,
     repo: &Repo,
@@ -412,9 +444,32 @@ fn write_repo_base(
     options: &BaseOptions,
     budget: &mut Budget,
     notes: &mut Vec<String>,
-) -> Result<String> {
+) -> Result<CommitArtifact> {
     let parent = repo.head_commit()?;
-    let parent_tree = match &parent {
+    let request = CommitRequest {
+        parent: parent.clone(),
+        eol_reference: parent,
+        reference: base_ref(&options.label),
+        message: format!("base of {} ({})", options.label, mapping_targets(mappings)),
+    };
+    write_repo_commit(reader, repo, mappings, options, &request, budget, notes)
+}
+
+/// Writes one commit to `request.reference` and returns it with the scans
+/// it read. The base and every snapshot share this code; only the parent,
+/// the eol reference, the target ref and the message differ.
+fn write_repo_commit(
+    reader: &ImageReader,
+    repo: &Repo,
+    mappings: &[&Mapping],
+    options: &BaseOptions,
+    request: &CommitRequest,
+    budget: &mut Budget,
+    notes: &mut Vec<String>,
+) -> Result<CommitArtifact> {
+    let parent = request.parent.as_deref();
+    let eol_reference = request.eol_reference.as_deref();
+    let parent_tree = match parent {
         Some(parent) => ParentTree::from_entries(repo.ls_tree(parent)?),
         None => ParentTree::default(),
     };
@@ -727,7 +782,7 @@ fn write_repo_base(
                                     &mut cat_file,
                                     entry,
                                     shared,
-                                    parent.as_deref(),
+                                    eol_reference,
                                     budget,
                                     options.max_blob_bytes,
                                     &mut counters,
@@ -759,7 +814,7 @@ fn write_repo_base(
                                 &mut cat_file,
                                 entry,
                                 ConversionRoute::Normalize(EolRule::Auto),
-                                parent.as_deref(),
+                                eol_reference,
                                 budget,
                                 options.max_blob_bytes,
                                 &mut counters,
@@ -794,14 +849,12 @@ fn write_repo_base(
 
     // Phase B: the commit — clear each mapped subtree, re-emit gitlinks
     // and carried-forward entries, then add the streamed rows.
-    let targets = mappings
-        .iter()
-        .map(|mapping| mapping.image.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let reference = base_ref(&options.label);
-    let message = format!("base of {} ({targets})", options.label);
-    fast_import.begin_commit(&reference, parent.as_deref(), &message, options.unix_time)?;
+    fast_import.begin_commit(
+        &request.reference,
+        parent,
+        &request.message,
+        options.unix_time,
+    )?;
     let mut deleted_all = false;
     for (mapping, plan) in mappings.iter().zip(&planned) {
         if !plan.emit_delete {
@@ -879,14 +932,14 @@ fn write_repo_base(
         fast_import.modify(&mode, &source, &path)?;
     }
     fast_import.finish()?;
-    let base = repo.rev_parse(&reference)?;
-    // A high-risk file that was already in HEAD and changed needs a note
-    // too, not only a newly added one. Additions were recorded per entry
-    // above; the diff catches modifications. Advisory only: a diff failure
-    // (a broken external diff, an unreadable object) must not cost the run
-    // the base ref it just wrote.
-    if let Some(parent) = &parent {
-        match repo.changed_paths(parent, &base) {
+    let commit = repo.rev_parse(&request.reference)?;
+    // A high-risk file that was already in the parent and changed needs a
+    // note too, not only a newly added one. Additions were recorded per
+    // entry above; the diff catches modifications. Advisory only: a diff
+    // failure (a broken external diff, an unreadable object) must not cost
+    // the run the ref it just wrote.
+    if let Some(parent) = parent {
+        match repo.changed_paths(parent, &commit) {
             Ok(changed) => {
                 for changed in changed {
                     if is_high_risk(&changed) && parent_tree.entries.contains_key(&changed) {
@@ -895,13 +948,13 @@ fn write_repo_base(
                 }
             }
             Err(error) => notes.push(format!(
-                "the paths the base changed could not be listed ({error:#}); high-risk changes \
-                 may be missing from these notes"
+                "the paths the commit changed could not be listed ({error:#}); high-risk \
+                 changes may be missing from these notes"
             )),
         }
     }
     counters.flush(notes);
-    Ok(base)
+    Ok(CommitArtifact { commit, scans })
 }
 
 /// Classifies one mapping's scan into included entries, carry-forward
@@ -1360,7 +1413,7 @@ impl std::error::Error for BlobTooLarge {}
 /// fast-import; a failure after the blob header keeps the charge, because
 /// the frame may have been partly emitted and the path is not retried.
 // Streaming needs the reader, both git sinks, the entry, the route, the
-// reference parent, the shared budget, the per-blob limit and the note
+// eol reference tree, the shared budget, the per-blob limit and the note
 // counters; the argument count is the clearest shape.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_file(
@@ -1369,7 +1422,7 @@ pub fn stream_file(
     cat_file: &mut CatFileBatch,
     entry: &PlannedEntry,
     route: ConversionRoute,
-    parent: Option<&str>,
+    eol_reference: Option<&str>,
     budget: &mut Budget,
     max_blob_bytes: u64,
     counters: &mut NoteCounters,
@@ -1445,7 +1498,8 @@ pub fn stream_file(
                 stats,
                 convert,
                 read_mismatch,
-            } = match prepare_normalize(reader, &inode, size, rule, parent, cat_file, entry) {
+            } = match prepare_normalize(reader, &inode, size, rule, eol_reference, cat_file, entry)
+            {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     budget.refund(&entry.repo_path, size);
@@ -1519,7 +1573,7 @@ fn prepare_normalize(
     inode: &Ext4Inode,
     size: u64,
     rule: EolRule,
-    parent: Option<&str>,
+    eol_reference: Option<&str>,
     cat_file: &mut CatFileBatch,
     entry: &PlannedEntry,
 ) -> Result<Prepared> {
@@ -1564,14 +1618,14 @@ fn prepare_normalize(
                 false
             } else {
                 // The reference-blob exception, queried lazily against the
-                // fixed parent tree: no reference blob (an unborn
-                // repository, or a new path) means convert, like git's
-                // new-file case. The stats stream, so a huge reference blob
-                // is never materialized.
-                match parent {
-                    Some(parent) => {
-                        let reference =
-                            cat_file.blob_stats(&format!("{parent}:{}", entry.repo_path))?;
+                // fixed reference tree (`base^` for a snapshot): no
+                // reference blob (an unborn repository, or a new path)
+                // means convert, like git's new-file case. The stats
+                // stream, so a huge reference blob is never materialized.
+                match eol_reference {
+                    Some(reference_tree) => {
+                        let reference = cat_file
+                            .blob_stats(&format!("{reference_tree}:{}", entry.repo_path))?;
                         !reference.is_some_and(|stats| stats.reference_has_crlf())
                     }
                     None => true,
@@ -1924,6 +1978,7 @@ mod tests {
             root_unreadable: Some(
                 "the mapping root cannot be listed: the inode owns no blocks".to_owned(),
             ),
+            root_stability: None,
             entries: Vec::new(),
         };
         let mut ignore = CheckIgnoreSession::new(&repo.root).unwrap();
@@ -2425,6 +2480,60 @@ mod tests {
             max_total_bytes: 1024 * 1024,
             unix_time: 0,
         }
+    }
+
+    #[test]
+    fn a_commit_can_target_a_ref_and_parent_other_than_head() {
+        let Some((directory, repo)) = repo_fixture(&[("keep.txt", "k\n")]) else {
+            return;
+        };
+        // A second commit, so the custom parent is not HEAD.
+        std::fs::write(directory.path().join("later.txt"), "later\n").unwrap();
+        commit_all(&repo, "later");
+        let parent = repo.rev_parse("HEAD^").unwrap();
+
+        let (image, _ino) = image_with_file(directory.path(), b"a\n");
+        let (reader, _state) = ImageReader::open(&image).unwrap();
+        let root = directory.path().to_string_lossy().into_owned();
+        let mapping = mapping_at(&root, "/src", "");
+        let mappings = [&mapping];
+        let request = CommitRequest {
+            parent: Some(parent.clone()),
+            eol_reference: Some(parent.clone()),
+            reference: "refs/ext4kit/out/custom".to_owned(),
+            message: "custom commit".to_owned(),
+        };
+        let mut budget = Budget::new(1 << 20);
+        let mut notes = Vec::new();
+        let artifact = write_repo_commit(
+            &reader,
+            &repo,
+            &mappings,
+            &options_for("out"),
+            &request,
+            &mut budget,
+            &mut notes,
+        )
+        .unwrap();
+
+        assert_eq!(
+            repo.rev_parse("refs/ext4kit/out/custom").unwrap(),
+            artifact.commit
+        );
+        assert_eq!(
+            repo.rev_parse(&format!("{}^", artifact.commit)).unwrap(),
+            parent
+        );
+        assert_eq!(artifact.scans.len(), 1);
+        assert!(artifact.scans[0].root_stability.is_some());
+        let mut cat_file = CatFileBatch::new(&repo.root).unwrap();
+        assert_eq!(
+            cat_file
+                .blob(&format!("{}:a.txt", artifact.commit))
+                .unwrap()
+                .as_deref(),
+            Some(b"a\n".as_slice())
+        );
     }
 
     #[test]
