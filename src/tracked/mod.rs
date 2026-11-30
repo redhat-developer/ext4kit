@@ -13,6 +13,7 @@ pub mod create;
 pub mod names;
 pub mod scan;
 pub mod sidecar;
+pub mod snapshot;
 
 use std::path::Path;
 

@@ -68,6 +68,13 @@ impl Stability {
             links: inode.i_links_count,
         }
     }
+
+    /// The fields of `inode`, derived exactly as the walk records them, so
+    /// the publication gate compares like with like.
+    pub(crate) fn of_inode(inode: &Ext4Inode) -> Self {
+        let kind = EntryKind::of(inode);
+        Self::of(inode, entry_size(inode, kind))
+    }
 }
 
 /// One walked path under a mapping target.
