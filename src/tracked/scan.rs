@@ -106,6 +106,10 @@ pub struct MappingScan {
     /// mapping — no entry, no deletion — but the root did resolve, so the
     /// commit layer can tell the two cases apart in its notes.
     pub root_unreadable: Option<String>,
+    /// The root inode's stability fields, recorded when the root resolves.
+    /// The root is visited by the walk but is not one of `entries`; the
+    /// publication gate re-reads it like every other visited inode.
+    pub root_stability: Option<Stability>,
     /// DFS preorder: directories before their children.
     pub entries: Vec<ScannedEntry>,
 }
@@ -131,7 +135,7 @@ struct DirFrame {
 /// report names the offending component.
 pub fn scan_mapping(reader: &ImageReader, target: &str, is_file: bool) -> MappingScan {
     let mut scan = MappingScan::default();
-    let root = match resolve_root(reader, target, is_file) {
+    let (root, root_stability) = match resolve_root(reader, target, is_file) {
         Ok(root) => root,
         Err(replaced) => {
             scan.replaced = Some(replaced);
@@ -139,6 +143,7 @@ pub fn scan_mapping(reader: &ImageReader, target: &str, is_file: bool) -> Mappin
         }
     };
     scan.root_ino = Some(root);
+    scan.root_stability = Some(root_stability);
     if is_file {
         // The mapping target is the single file; its "relative path" is
         // empty, so the commit layer maps it to the mapping's own
@@ -238,8 +243,13 @@ pub fn scan_mapping(reader: &ImageReader, target: &str, is_file: bool) -> Mappin
 }
 
 /// Resolves `target` from the filesystem root without following any
-/// symlink, and checks the final kind against the mapping.
-fn resolve_root(reader: &ImageReader, target: &str, is_file: bool) -> Result<u32, String> {
+/// symlink, checks the final kind against the mapping and records the
+/// root inode's stability fields.
+fn resolve_root(
+    reader: &ImageReader,
+    target: &str,
+    is_file: bool,
+) -> Result<(u32, Stability), String> {
     let kind = if is_file { "file" } else { "directory" };
     let mut current = EXT4_ROOT_INO;
     let components: Vec<&str> = target.split('/').filter(|c| !c.is_empty()).collect();
@@ -258,18 +268,32 @@ fn resolve_root(reader: &ImageReader, target: &str, is_file: bool) -> Result<u32
             .read_inode(ino)
             .map_err(|error| format!("cannot read {so_far}: {error}"))?;
         let is_last = index == components.len() - 1;
+        let stability = || {
+            let file_kind = EntryKind::of(&inode);
+            Stability::of(&inode, entry_size(&inode, file_kind))
+        };
         match inode.file_type() {
             S_IFLNK => return Err(format!("{so_far} is a symlink, not a real {kind}")),
             S_IFDIR if is_last && is_file => return Err(format!("{so_far} is not a {kind}")),
-            S_IFDIR if is_last => return Ok(ino),
+            S_IFDIR if is_last => return Ok((ino, stability())),
             S_IFDIR => current = ino,
-            S_IFREG if is_last && is_file => return Ok(ino),
+            S_IFREG if is_last && is_file => return Ok((ino, stability())),
             _ => return Err(format!("{so_far} is not a {kind}")),
         }
     }
     Err(format!(
         "{target} is the filesystem root; a mapping target is always a named entry"
     ))
+}
+
+/// The size the walk records for an inode: the full 64-bit size for
+/// regular files, the low word for every other kind. The stability gate
+/// re-reads with this same derivation.
+fn entry_size(inode: &Ext4Inode, kind: EntryKind) -> u64 {
+    match kind {
+        EntryKind::File => u64::from(inode.i_size_lo) | (u64::from(inode.i_size_high) << 32),
+        _ => u64::from(inode.i_size_lo),
+    }
 }
 
 /// Builds the entry for one listed child, or the reason it is corrupt.
@@ -287,10 +311,7 @@ fn entry_for(
         .map_err(|error| format!("the inode cannot be read: {error}"))?;
     let kind = EntryKind::of(&inode);
     let verdict = names::validate_component(name, kind == EntryKind::Symlink);
-    let size = match kind {
-        EntryKind::File => u64::from(inode.i_size_lo) | (u64::from(inode.i_size_high) << 32),
-        _ => u64::from(inode.i_size_lo),
-    };
+    let size = entry_size(&inode, kind);
     let mut entry = ScannedEntry {
         rel_path: rel_path.to_owned(),
         kind,
