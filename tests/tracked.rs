@@ -12,6 +12,7 @@ use common::{Image, arg, ext4kit};
 use serde_json::Value;
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::OnceLock,
@@ -85,24 +86,34 @@ impl Fixture {
 fn fixture(files: &[(&str, &str)]) -> Fixture {
     let directory = tempfile::tempdir().expect("a fresh temp directory");
     let repo = directory.path().join("repo");
-    fs::create_dir_all(&repo).expect("the repo directory");
+    init_repo_at(&repo, files, "init");
+    Fixture { directory, repo }
+}
+
+/// A committed repository at `path`, with the same pinned host config as
+/// [`fixture`]: second repositories (nested clones, submodule sources)
+/// must be byte-deterministic too, not shaped by the host's global git
+/// config.
+fn init_repo_at(path: &Path, files: &[(&str, &str)], message: &str) {
+    fs::create_dir_all(path).expect("the repo directory");
     for (name, content) in files {
-        let path = repo.join(name);
-        if let Some(parent) = path.parent() {
+        let file = path.join(name);
+        if let Some(parent) = file.parent() {
             fs::create_dir_all(parent).expect("the parent directory");
         }
-        fs::write(path, content).expect("the fixture file");
+        fs::write(file, content).expect("the fixture file");
     }
-    // The host's global config may sign commits or normalize line
-    // endings; pin both so fixtures are byte-deterministic.
-    git_ok(&repo, &["init", "--quiet"]);
-    git_ok(&repo, &["config", "user.email", "t@example.com"]);
-    git_ok(&repo, &["config", "user.name", "T"]);
-    git_ok(&repo, &["config", "commit.gpgsign", "false"]);
-    git_ok(&repo, &["config", "core.autocrlf", "false"]);
-    git_ok(&repo, &["add", "-A"]);
-    git_ok(&repo, &["commit", "--quiet", "-m", "init"]);
-    Fixture { directory, repo }
+    for args in [
+        &["init", "--quiet"][..],
+        &["config", "user.email", "t@example.com"][..],
+        &["config", "user.name", "T"][..],
+        &["config", "commit.gpgsign", "false"][..],
+        &["config", "core.autocrlf", "false"][..],
+    ] {
+        git_ok(path, args);
+    }
+    git_ok(path, &["add", "-A"]);
+    git_ok(path, &["commit", "--quiet", "-m", message]);
 }
 
 /// Runs `ext4kit create EXTRA... --add REPO:/opt IMAGE`.
@@ -319,6 +330,26 @@ fn overlapping_targets_disable_tracking_but_not_the_create() {
 }
 
 #[test]
+fn mappings_outside_repositories_are_reported_not_tracked() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let untracked = fixture.directory.path().join("plain");
+    fs::create_dir_all(&untracked).unwrap();
+    fs::write(untracked.join("x.txt"), "x\n").unwrap();
+    let image = fixture.image("out.img");
+    let output = create_tracked(&untracked, &[], &image);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("not inside a git repository"),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!sidecar_exists(&image));
+}
+
+#[test]
 fn label_collisions_fail_before_anything_is_written() {
     if !git_ready() {
         return;
@@ -444,6 +475,32 @@ fn mounted_old_images_are_refused_until_replaced() {
     );
     assert!(output.status.success(), "{output:?}");
     assert_ne!(base_sha(&fixture.repo, "out"), old_base);
+}
+
+#[test]
+fn artifact_directories_are_advised_but_baselined() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    fs::create_dir_all(fixture.repo.join("node_modules/pkg")).unwrap();
+    fs::write(fixture.repo.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    let image = fixture.image("out.img");
+    let output = create_tracked(&fixture.repo, &[], &image);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("node_modules/ is neither ignored nor tracked"),
+        "{stderr}"
+    );
+    // Display only: the directory is imported and baselined like any
+    // other content, because the repo's declared policy is the only one.
+    let entries = base_entries(&fixture.repo, "out");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.ends_with("node_modules/pkg/index.js"))
+    );
 }
 
 #[test]
@@ -770,6 +827,227 @@ fn ignored_files_follow_the_label_policy() {
 }
 
 #[test]
+fn force_added_files_under_ignored_directories_survive() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n"), (".gitignore", "build/\n")]);
+    fs::create_dir_all(fixture.repo.join("build")).unwrap();
+    fs::write(fixture.repo.join("build/keep.txt"), "keep\n").unwrap();
+    git_ok(&fixture.repo, &["add", "-f", "build/keep.txt"]);
+    git_ok(&fixture.repo, &["commit", "--quiet", "-m", "force add"]);
+    fs::write(fixture.repo.join("build/other.txt"), "other\n").unwrap();
+
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    let entries = base_entries(&fixture.repo, "out");
+    // The tracked descendant keeps the ignored directory from being
+    // pruned; the untracked file under it stays excluded.
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.ends_with("build/keep.txt"))
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.ends_with("build/other.txt"))
+    );
+    let base = base_sha(&fixture.repo, "out");
+    assert_eq!(
+        diff_names(&fixture.repo, "HEAD", &base),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn nested_repositories_are_boundaries_in_the_base() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    // Nested clones, not submodules of the outer repository.
+    init_repo_at(
+        &fixture.repo.join("vendor/lib"),
+        &[("secret.txt", "s\n")],
+        "nested",
+    );
+    init_repo_at(
+        &fixture.repo.join("vendor/other"),
+        &[("note.txt", "n\n")],
+        "other",
+    );
+
+    let image = fixture.image("out.img");
+    let output = create_tracked(&fixture.repo, &[], &image);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Both boundaries collapse into one note naming the class and every
+    // path, not one line per repository.
+    let notes: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("nested repositories are skipped"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{stderr}");
+    for path in ["vendor/lib", "vendor/other"] {
+        assert!(notes[0].contains(path), "{path}: {stderr}");
+    }
+    let entries = base_entries(&fixture.repo, "out");
+    assert!(
+        !entries.iter().any(|entry| entry.contains("vendor/")),
+        "nested repository files must not enter the outer commit: {entries:?}"
+    );
+}
+
+#[test]
+fn submodule_pointers_survive_a_root_mapping() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    // A real submodule, added from a sibling repository.
+    let sub_repo = fixture.directory.path().join("lib");
+    init_repo_at(&sub_repo, &[("lib.txt", "l\n")], "lib");
+    git_ok(
+        &fixture.repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "../lib",
+            "lib",
+        ],
+    );
+    git_ok(&fixture.repo, &["commit", "--quiet", "-m", "submodule"]);
+    let expected_gitlink = git_stdout(&fixture.repo, &["rev-parse", "HEAD:lib"]);
+
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    // The root mapping uses deleteall, which clears gitlinks: the
+    // pointer must be re-emitted unchanged.
+    let entries = base_entries(&fixture.repo, "out");
+    let gitlink = entries
+        .iter()
+        .find(|entry| entry.ends_with("\tlib"))
+        .expect("the submodule entry");
+    // `160000 commit <sha>\tlib`: the pointer is unchanged.
+    assert!(gitlink.starts_with("160000"), "{gitlink}");
+    let sha = gitlink.split_whitespace().nth(2).unwrap();
+    assert_eq!(sha, expected_gitlink, "{gitlink}");
+    assert!(entries.iter().any(|entry| entry.ends_with(".gitmodules")));
+    // Nothing from inside the submodule leaked.
+    assert!(!entries.iter().any(|entry| entry.ends_with("lib/lib.txt")));
+}
+
+#[test]
+fn failing_clean_filters_carry_forward_instead_of_aborting() {
+    if !git_ready() {
+        return;
+    }
+    // A filter attribute whose clean command is missing or crashes must
+    // not cost the run its tracking: the paths are carried forward and
+    // the failure is one grouped note, like a missing git-lfs.
+    let fixture = fixture(&[
+        (".gitattributes", "*.dat filter=upper\n"),
+        ("keep.txt", "keep\n"),
+        ("data.dat", "clean me\n"),
+        ("more.dat", "and me\n"),
+        ("sub/deep.dat", "me too\n"),
+    ]);
+    git_ok(&fixture.repo, &["config", "filter.upper.clean", "false"]);
+    git_ok(&fixture.repo, &["config", "filter.upper.required", "true"]);
+
+    let image = fixture.image("out.img");
+    let output = create_tracked(&fixture.repo, &[], &image);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Every git error names its path, so grouping must key on the driver:
+    // three failures are one line, not three.
+    let notes: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("failed their clean filter"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{stderr}");
+    assert!(
+        notes[0].contains("3 paths failed their clean filter (filter=upper)"),
+        "{stderr}"
+    );
+    for path in ["data.dat", "more.dat", "sub/deep.dat"] {
+        assert!(notes[0].contains(path), "{path}: {stderr}");
+    }
+    // The base keeps the parent's data.dat (carried forward) and every
+    // other path: identical to HEAD.
+    let base = base_sha(&fixture.repo, "out");
+    assert_eq!(
+        diff_names(&fixture.repo, "HEAD", &base),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn awkward_image_names_derive_a_label_instead_of_failing() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+
+    // A space in the image name is transformed, not rejected: the user
+    // asked for an image, not a label.
+    let image = fixture.image("My Repo.img");
+    create_ok(&fixture.repo, &[], &image);
+    assert_eq!(sidecar(&image)["label"], "my-repo");
+    // The derived label's base ref resolves; rev-parse fails the test
+    // here if it does not.
+    base_sha(&fixture.repo, "my-repo");
+
+    let image = fixture.image(".hidden.img");
+    create_ok(&fixture.repo, &[], &image);
+    assert_eq!(sidecar(&image)["label"], "hidden");
+
+    // A device name with an extension derives a usable label: the dash
+    // breaks the reserved part before the first dot.
+    let image = fixture.image("con.tar.img");
+    create_ok(&fixture.repo, &[], &image);
+    assert_eq!(sidecar(&image)["label"], "con-.tar");
+    base_sha(&fixture.repo, "con-.tar");
+
+    // An explicitly chosen label is still validated, reserved device
+    // names included.
+    let output = create_tracked(&fixture.repo, &["--label", "con"], &fixture.image("x.img"));
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("not usable as a git ref component"),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn dash_leading_subtrees_still_report_dirty_state() {
+    if !git_ready() {
+        return;
+    }
+    // A repo-relative path starting with a dash: the dirty check must
+    // treat it as a path, not an option, or the whole create fails.
+    let fixture = fixture(&[("-dist/a.txt", "a\n")]);
+    fs::write(fixture.repo.join("-dist/a.txt"), "changed\n").unwrap();
+    let image = fixture.image("out.img");
+    let add = format!("{}:/opt/d", arg(&fixture.repo.join("-dist")));
+    let output = ext4kit(&[
+        "create",
+        "--track",
+        "--add",
+        add.as_str(),
+        arg(&image).as_str(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("uncommitted changes"), "{stderr}");
+    assert_eq!(sidecar(&image)["repos"][0]["dirty_at_create"], true);
+}
+
+#[test]
 fn tracking_is_opt_in() {
     if !git_ready() {
         return;
@@ -824,6 +1102,172 @@ fn images_without_tracked_content_get_no_sidecar() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!sidecar_exists(&image));
+}
+
+/// Writes `content` as a blob in `repo` and returns its SHA.
+fn hash_blob(repo: &Path, content: &[u8]) -> String {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("hash-object runs");
+    child.stdin.take().unwrap().write_all(content).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Stages `raw` (any bytes) in `repo`'s index with `mode` and `sha`. Raw
+/// bytes cannot cross a Windows command line, so the record goes through
+/// `update-index --index-info` on stdin.
+fn index_raw_path(repo: &Path, mode: &str, sha: &str, raw: &[u8]) {
+    let mut record = format!("{mode} {sha}\t").into_bytes();
+    record.extend_from_slice(raw);
+    record.push(0);
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("update-index runs");
+    child.stdin.take().unwrap().write_all(&record).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn host_incompatible_head_paths_are_kept_in_the_base() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    // A name with a non-UTF-8 byte is incompatible with every host
+    // filesystem, so the file can exist only in git. The base's delete of
+    // the unmapped path must not drop it silently.
+    let blob = hash_blob(&fixture.repo, b"weird content\n");
+    let weird: &[u8] = b"bad\xffname.txt";
+    index_raw_path(&fixture.repo, "100644", &blob, weird);
+    git_ok(&fixture.repo, &["commit", "--quiet", "-m", "weird"]);
+
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    // The base keeps the path with its blob unchanged: identical to HEAD.
+    let base = base_sha(&fixture.repo, "out");
+    assert_eq!(
+        diff_names(&fixture.repo, "HEAD", &base),
+        Vec::<String>::new()
+    );
+    // The raw bytes are in the base tree, not a lossy U+FFFD name.
+    let listed = git(&fixture.repo, &["ls-tree", "-r", "-z", &base]);
+    assert!(
+        listed
+            .stdout
+            .windows(weird.len())
+            .any(|window| window == weird),
+        "the raw path must survive: {:?}",
+        listed.stdout
+    );
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains(&blob),
+        "the blob must be unchanged: {:?}",
+        listed.stdout
+    );
+}
+
+#[test]
+fn host_incompatible_head_directories_are_kept_in_the_base() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    // The incompatible component is a directory: the probe that asks git
+    // whether it can re-create the path must not reject it just because
+    // an index never holds tree entries.
+    let blob = hash_blob(&fixture.repo, b"inside\n");
+    index_raw_path(&fixture.repo, "100644", &blob, b"bad\xffdir/one.txt");
+    index_raw_path(&fixture.repo, "100644", &blob, b"bad\xffdir/sub/two.txt");
+    git_ok(&fixture.repo, &["commit", "--quiet", "-m", "weird dir"]);
+
+    let image = fixture.image("out.img");
+    let output = create_tracked(&fixture.repo, &[], &image);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // A rejection note names the path it rejects, whatever its wording:
+    // asserting the directory's (lossy) name appears nowhere checks the
+    // contract without coupling the test to the note's phrasing.
+    let dir = String::from_utf8_lossy(b"bad\xffdir");
+    assert!(
+        !printed.contains(dir.as_ref()),
+        "the directory must not be reported as deleted: {printed}"
+    );
+    let base = base_sha(&fixture.repo, "out");
+    assert_eq!(
+        diff_names(&fixture.repo, "HEAD", &base),
+        Vec::<String>::new()
+    );
+    let listed = git(
+        &fixture.repo,
+        &["ls-tree", "-r", "-z", "--name-only", &base],
+    );
+    for raw in [&b"bad\xffdir/one.txt"[..], b"bad\xffdir/sub/two.txt"] {
+        assert!(
+            listed.stdout.split(|&b| b == 0).any(|path| path == raw),
+            "{raw:?} must survive: {:?}",
+            listed.stdout
+        );
+    }
+}
+
+#[test]
+fn host_incompatible_gitlinks_keep_their_raw_name() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    // A gitlink's target commit need not exist in the outer repository.
+    let pointer = "1111111111111111111111111111111111111111";
+    let raw: &[u8] = b"bad\xffsub";
+    index_raw_path(&fixture.repo, "160000", pointer, raw);
+    git_ok(
+        &fixture.repo,
+        &["commit", "--quiet", "-m", "weird submodule"],
+    );
+
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    let base = base_sha(&fixture.repo, "out");
+    assert_eq!(
+        diff_names(&fixture.repo, "HEAD", &base),
+        Vec::<String>::new()
+    );
+    let listed = git(&fixture.repo, &["ls-tree", "-r", "-z", &base]);
+    let expected = [format!("160000 commit {pointer}\t").as_bytes(), raw].concat();
+    assert!(
+        listed
+            .stdout
+            .split(|&b| b == 0)
+            .any(|line| line == expected),
+        "the gitlink must keep its raw name: {:?}",
+        listed.stdout
+    );
 }
 
 #[test]
