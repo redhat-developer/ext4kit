@@ -1,7 +1,8 @@
-//! End-to-end tests for folder tracking at create time: the sidecar, the
-//! create-time checks and the base refs. The `snapshot` command lands in
-//! the next step, so re-create semantics are tested through its step-3
-//! shape: unsnapshotted work can only be discarded, never silently.
+//! End-to-end tests for folder tracking: the create-time sidecar, checks and
+//! base refs, and the `snapshot` verb that appends the image's state to the
+//! label's chain. Re-create semantics are still tested through their step-3
+//! shape: unsnapshotted work can only be discarded, never silently (taking a
+//! final snapshot on re-create lands in a later change).
 //!
 //! The tests follow the e2fsprogs skip pattern: skipped with a note when
 //! git is absent, failing instead under `EXT4KIT_REQUIRE_GIT=1` in CI.
@@ -135,6 +136,78 @@ fn create_ok(repo: &Path, extra: &[&str], image: &Path) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+}
+
+/// Runs `ext4kit snapshot EXTRA... IMAGE`.
+fn snapshot(image: &Path, extra: &[&str]) -> Output {
+    let mut args: Vec<String> = vec!["snapshot".to_owned()];
+    args.extend(extra.iter().map(|flag| (*flag).to_owned()));
+    args.push(arg(image));
+    ext4kit(&args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Runs `ext4kit snapshot EXTRA... IMAGE`, panics on failure and returns
+/// its stdout.
+fn snapshot_ok(image: &Path, extra: &[&str]) -> String {
+    let output = snapshot(image, extra);
+    assert!(
+        output.status.success(),
+        "snapshot {extra:?} failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    String::from_utf8(output.stdout).expect("snapshot prints UTF-8")
+}
+
+/// Runs `ext4kit edit IMAGE ARGS` and panics on failure.
+fn edit_ok(image: &Path, args: &[&str]) {
+    let image_arg = arg(image);
+    let mut full = vec!["edit", image_arg.as_str()];
+    full.extend_from_slice(args);
+    let output = ext4kit(&full);
+    assert!(
+        output.status.success(),
+        "edit {args:?} failed: {}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// Feeds `diff` to `git -C REPO apply -3` on stdin.
+fn apply_diff(repo: &Path, diff: &[u8]) {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["apply", "-3"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("git apply runs");
+    child.stdin.take().unwrap().write_all(diff).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "git apply -3 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The refs under the label's `pending/` namespace, which a run must never
+/// leave behind.
+fn pending_refs(repo: &Path, label: &str) -> Vec<String> {
+    git_stdout(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("refs/ext4kit/{label}/pending"),
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// Runs `ext4kit create --track --add REPO:/opt --add OTHER:/srv IMAGE`.
@@ -1280,6 +1353,248 @@ fn created_tracked_images_still_pass_e2fsck() {
     create_ok(&fixture.repo, &[], &image);
     // The tracking steps must not change what e2fsck sees.
     Image::check(&image);
+}
+
+#[test]
+fn snapshot_appends_an_edit_and_prints_runnable_commands() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    let base = base_sha(&fixture.repo, "out");
+    let initial_head = git_stdout(&fixture.repo, &["rev-parse", "HEAD"]);
+
+    // The agent added a file inside the VM: the image changed, the host
+    // checkout did not. One blob is binary, so the piped apply route has to
+    // carry the binary patch data too, not only the text hunks.
+    let host = fixture.directory.path().join("b.txt");
+    fs::write(&host, "b\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/b.txt"]);
+    let binary: &[u8] = &[0, 1, 2, 0xff, b'\n'];
+    let binary_host = fixture.directory.path().join("bin.dat");
+    fs::write(&binary_host, binary).unwrap();
+    edit_ok(&image, &["write", &arg(&binary_host), "/opt/repo/bin.dat"]);
+
+    let stdout = snapshot_ok(&image, &[]);
+    let head = git_stdout(&fixture.repo, &["rev-parse", "refs/ext4kit/out/head"]);
+    assert!(stdout.contains(&format!("published {head} in")), "{stdout}");
+
+    // The first snapshot parents on the create-time base and holds the edit.
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", &format!("{head}^")]),
+        base
+    );
+    assert_eq!(
+        diff_names(&fixture.repo, &base, &head),
+        vec!["A\tb.txt".to_owned(), "A\tbin.dat".to_owned()]
+    );
+    assert_eq!(
+        git_stdout(&fixture.repo, &["show", &format!("{head}:b.txt")]),
+        "b"
+    );
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+
+    // The footer names this repository, the refs and this commit.
+    let root = sidecar(&image)["repos"][0]["root"]
+        .as_str()
+        .expect("the sidecar records a root")
+        .to_owned();
+    for expected in [
+        format!("git -C \"{root}\" show --stat {head}"),
+        format!("git -C \"{root}\" diff refs/ext4kit/out/base refs/ext4kit/out/head"),
+        format!("git -C \"{root}\" cherry-pick {head}"),
+        format!("git -C \"{root}\" diff --binary {head}~1 {head} | git -C \"{root}\" apply -3"),
+    ] {
+        assert!(
+            stdout.contains(&expected),
+            "missing {expected:?} in:\n{stdout}"
+        );
+    }
+
+    // Every printed command runs: the review commands are read-only, the
+    // cherry-pick applies the snapshot onto the clean HEAD (whose tree is
+    // the base) and the piped diff applies the same change without a commit.
+    git_ok(&fixture.repo, &["show", "--stat", &head]);
+    git_ok(
+        &fixture.repo,
+        &["diff", "refs/ext4kit/out/base", "refs/ext4kit/out/head"],
+    );
+    git_ok(&fixture.repo, &["cherry-pick", &head]);
+    git_ok(&fixture.repo, &["reset", "--hard", "HEAD~1"]);
+    let diff = git(
+        &fixture.repo,
+        &["diff", "--binary", &format!("{head}~1"), &head],
+    );
+    assert!(diff.status.success());
+    apply_diff(&fixture.repo, &diff.stdout);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("b.txt")).unwrap(),
+        "b\n"
+    );
+    assert_eq!(
+        fs::read(fixture.repo.join("bin.dat")).unwrap(),
+        binary,
+        "the binary blob survives the piped apply route"
+    );
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", "HEAD"]),
+        initial_head,
+        "applying the diff moves no ref"
+    );
+}
+
+#[test]
+fn a_subdirectory_mapping_restricts_the_footer_to_its_subtree() {
+    if !git_ready() {
+        return;
+    }
+    // Only repo/sub is imported, so the footer's diff must be restricted to
+    // that git path; the repository's other paths are not in the image.
+    let fixture = fixture(&[
+        ("keep.txt", "k\n"),
+        ("sub/a.txt", "a\n"),
+        ("other/b.txt", "b\n"),
+    ]);
+    let image = fixture.image("out.img");
+    let add = format!("{}:/opt", arg(&fixture.repo.join("sub")));
+    let output = ext4kit(&[
+        "create",
+        "--track",
+        "--add",
+        add.as_str(),
+        arg(&image).as_str(),
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let base = base_sha(&fixture.repo, "out");
+
+    let host = fixture.directory.path().join("new.txt");
+    fs::write(&host, "n\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/sub/new.txt"]);
+    let stdout = snapshot_ok(&image, &[]);
+    let head = git_stdout(&fixture.repo, &["rev-parse", "refs/ext4kit/out/head"]);
+    assert_eq!(
+        diff_names(&fixture.repo, &base, &head),
+        vec!["A\tsub/new.txt".to_owned()]
+    );
+
+    // The restricted `apply` route is printed...
+    let root = sidecar(&image)["repos"][0]["root"]
+        .as_str()
+        .expect("the sidecar records a root")
+        .to_owned();
+    let expected = format!(
+        "git -C \"{root}\" diff --binary {head}~1 {head} -- \":(literal)sub\" | git -C \"{root}\" apply -3"
+    );
+    assert!(
+        stdout.contains(&expected),
+        "missing {expected:?} in:\n{stdout}"
+    );
+
+    // ...and it applies exactly the mapped change onto a clean checkout.
+    let diff = git(
+        &fixture.repo,
+        &[
+            "diff",
+            "--binary",
+            &format!("{head}~1"),
+            &head,
+            "--",
+            ":(literal)sub",
+        ],
+    );
+    assert!(diff.status.success());
+    apply_diff(&fixture.repo, &diff.stdout);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("sub/new.txt")).unwrap(),
+        "n\n"
+    );
+}
+
+#[test]
+fn a_second_snapshot_chains_and_an_unchanged_image_reports_no_changes() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    let base = base_sha(&fixture.repo, "out");
+    let host = fixture.directory.path().join("new.txt");
+
+    fs::write(&host, "b\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/b.txt"]);
+    snapshot_ok(&image, &[]);
+    let first = git_stdout(&fixture.repo, &["rev-parse", "refs/ext4kit/out/head"]);
+
+    fs::write(&host, "c\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/c.txt"]);
+    snapshot_ok(&image, &[]);
+    let second = git_stdout(&fixture.repo, &["rev-parse", "refs/ext4kit/out/head"]);
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", &format!("{second}^")]),
+        first,
+        "the second snapshot chains onto the first"
+    );
+    assert_eq!(
+        git_stdout(
+            &fixture.repo,
+            &["rev-list", "--count", &format!("{base}..{second}")]
+        ),
+        "2"
+    );
+    let subjects = git_stdout(
+        &fixture.repo,
+        &["log", "--format=%s", &format!("{base}..{second}")],
+    );
+    assert_eq!(
+        subjects.lines().collect::<Vec<_>>(),
+        vec![
+            "snapshot 2 of out.img (/opt/repo)",
+            "snapshot 1 of out.img (/opt/repo)",
+        ]
+    );
+
+    // Nothing changed since the second snapshot: no commit, no ref move and
+    // no scratch ref left behind.
+    let stdout = snapshot_ok(&image, &[]);
+    assert!(stdout.contains("no changes in"), "{stdout}");
+    assert!(!stdout.contains("published "), "{stdout}");
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", "refs/ext4kit/out/head"]),
+        second
+    );
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+}
+
+#[test]
+fn snapshot_without_a_sidecar_is_refused_with_the_documented_message() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    // A plain create (no --track) writes the image and nothing else.
+    let add = format!("{}:/opt", arg(&fixture.repo));
+    let output = ext4kit(&["create", "--add", add.as_str(), arg(&image).as_str()]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!sidecar_exists(&image));
+
+    let output = snapshot(&image, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no tracked folders recorded"), "{stderr}");
+    assert!(stderr.contains("--add"), "{stderr}");
+    assert_eq!(
+        git_stdout(&fixture.repo, &["for-each-ref", "refs/ext4kit/"]),
+        "",
+        "a refused snapshot writes no refs"
+    );
 }
 
 #[test]

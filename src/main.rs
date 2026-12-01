@@ -8,8 +8,12 @@ use ext4kit::{
         local::{Engine, LocalImage},
         remote::RemoteImage,
     },
-    tracked::create::{
-        TrackedSource, TrackingFlags, finish_tracking, prepare_tracking, retire_old_tracking,
+    tracked::{
+        create::{
+            TrackedSource, TrackingFlags, finish_tracking, prepare_tracking, retire_old_tracking,
+        },
+        sidecar::Sidecar,
+        snapshot::{self, RepoOutcome, RepoReport, SnapshotOptions},
     },
     vfs::edit::{EntryAttributes, PathTest},
 };
@@ -19,6 +23,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Parser)]
@@ -98,6 +103,40 @@ enum Command {
         discard_unsnapshotted: bool,
 
         /// Print tracking phase timings.
+        #[arg(long)]
+        verbose: bool,
+    },
+
+    /// Append the image's current state to the label's snapshot chain, so an
+    /// agent's work inside a VM can be reviewed and applied with git. The
+    /// image must have been created with --track; freeze the guest
+    /// filesystem with fsfreeze for the duration of the run.
+    Snapshot {
+        /// Image created by ext4kit with --track.
+        #[arg(value_name = "IMAGE.IMG")]
+        image: PathBuf,
+
+        /// Publish even when the guest freeze was lost or an inode changed
+        /// while it was being read. What fired is recorded in the report and
+        /// in the commit message.
+        #[arg(long)]
+        allow_unstable: bool,
+
+        /// Publish even when the image UUID does not match the tracking
+        /// sidecar, which a copied sidecar or a wrapper mix-up produces.
+        #[arg(long)]
+        ignore_uuid: bool,
+
+        /// Largest file included in a snapshot, in MiB.
+        #[arg(long, value_name = "MIB", default_value_t = 100)]
+        max_blob_size: u64,
+
+        /// Total bytes one snapshot may stream, in MiB (default: the image
+        /// size).
+        #[arg(long, value_name = "MIB")]
+        max_total_size: Option<u64>,
+
+        /// Print per-repository phase timings.
         #[arg(long)]
         verbose: bool,
     },
@@ -283,6 +322,21 @@ fn main() -> ExitCode {
             },
         )
         .map(|()| ExitCode::SUCCESS),
+        Command::Snapshot {
+            image,
+            allow_unstable,
+            ignore_uuid,
+            max_blob_size,
+            max_total_size,
+            verbose,
+        } => run_snapshot(
+            &image,
+            allow_unstable,
+            ignore_uuid,
+            max_blob_size,
+            max_total_size,
+            verbose,
+        ),
         Command::Edit { image, action } => run_edit(&image, action),
     };
     result.unwrap_or_else(|error| {
@@ -420,6 +474,157 @@ fn run_create(
         );
     }
     Ok(())
+}
+
+/// Runs `ext4kit snapshot`: appends the image's state to the label's chain
+/// and prints each repository's result, the notes and the git commands that
+/// review and apply the published commits.
+///
+/// A repository that failed or lost the race for `head` is reported and
+/// makes the exit code non-zero, but never undoes a repository that did
+/// publish: publication is not atomic across repositories.
+fn run_snapshot(
+    image: &Path,
+    allow_unstable: bool,
+    ignore_uuid: bool,
+    max_blob_size_mib: u64,
+    max_total_size_mib: Option<u64>,
+    verbose: bool,
+) -> anyhow::Result<ExitCode> {
+    const MIB: u64 = 1024 * 1024;
+    // The image bounds what one run may stream, so a sparse or crafted file
+    // cannot turn a snapshot into an unbounded copy.
+    let image_bytes = fs::metadata(image)
+        .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", image.display()))?
+        .len();
+    // The sidecar is read before the run, not after: the label names the refs
+    // the footer prints, and a footer that cannot be printed must not fail a
+    // snapshot that already published.
+    let sidecar = Sidecar::load(image)?;
+    let options = SnapshotOptions {
+        max_blob_bytes: max_blob_size_mib.saturating_mul(MIB),
+        max_total_bytes: max_total_size_mib
+            .map(|mib| mib.saturating_mul(MIB))
+            .unwrap_or(image_bytes),
+        unix_time: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+        allow_unstable,
+        ignore_uuid,
+        // Only a re-create of a crashed VM takes a final snapshot of a
+        // needs_recovery image; the standalone verb never asserts that.
+        crash_recovery_ok: false,
+        before_publish: None,
+        after_build: None,
+    };
+    let outcome = snapshot::snapshot(image, &options)?;
+
+    let mut published: Vec<(&RepoReport, &str)> = Vec::new();
+    for report in &outcome.repos {
+        match &report.outcome {
+            RepoOutcome::Published(sha) => {
+                println!("published {sha} in {}", report.root);
+                published.push((report, sha.as_str()));
+            }
+            RepoOutcome::NoChanges => println!("no changes in {}", report.root),
+            RepoOutcome::Concurrent => eprintln!(
+                "concurrent: {} (head moved while the snapshot was built; nothing was published)",
+                report.root
+            ),
+            RepoOutcome::Failed(reason) => eprintln!("failed: {}: {reason}", report.root),
+        }
+    }
+    // An --allow-unstable run records the up-front gates here and in every
+    // commit message; the per-repository notes already carry the late ones.
+    for gate in &outcome.gates {
+        eprintln!("warning: published despite a failed gate: {gate}");
+    }
+    for note in &outcome.notes {
+        eprintln!("note: {note}");
+    }
+    for report in &outcome.repos {
+        for note in &report.notes {
+            eprintln!("note: {}: {note}", report.root);
+        }
+    }
+    if verbose {
+        for report in &outcome.repos {
+            eprintln!(
+                "{}: scan {:.1}s, stream {:.1}s, publish {:.1}s",
+                report.root,
+                report.phases.scan.as_secs_f32(),
+                report.phases.stream.as_secs_f32(),
+                report.phases.publish.as_secs_f32()
+            );
+        }
+        eprintln!("snapshot finished in {:.1}s", outcome.elapsed.as_secs_f32());
+    }
+    if !published.is_empty() {
+        print_snapshot_footer(&sidecar, &published);
+    }
+
+    match outcome.failure() {
+        Some(error) => Err(error),
+        None => Ok(ExitCode::SUCCESS),
+    }
+}
+
+/// Prints the git commands that review and apply the published snapshots.
+///
+/// Every command names its repository with `-C`, so the lines run from any
+/// directory and from either shell. The refs live only in the clone, which
+/// is why cleanup is a note rather than a command.
+fn print_snapshot_footer(sidecar: &Sidecar, published: &[(&RepoReport, &str)]) {
+    let label = &sidecar.label;
+    for (report, sha) in published {
+        let root = &report.root;
+        // Restrict `apply` to the mapped subtrees, so reviewing an image never
+        // rewrites paths outside what --add imported. (`cherry-pick` above is
+        // bounded the same way: the commit carries every unmapped HEAD path
+        // forward unchanged, so its diff touches only mapped paths.) A
+        // repository-root mapping covers the whole tree, so any such mapping —
+        // root alone or mixed with subtrees — leaves the diff unrestricted;
+        // restricting it to the subtree mappings would silently drop the
+        // root-mapped changes.
+        let mut paths: Vec<String> = sidecar
+            .mappings
+            .iter()
+            .filter(|mapping| mapping.repo.as_deref() == Some(root.as_str()))
+            .map(|mapping| mapping.repo_path(""))
+            .collect();
+        let restriction = if paths.is_empty() || paths.iter().any(|path| path.is_empty()) {
+            String::new()
+        } else {
+            // Two mappings can name the same subtree; one pathspec suffices.
+            paths.sort();
+            paths.dedup();
+            // `:(literal)` keeps a directory whose name holds pathspec magic
+            // (`*`, `?`, `[`, or a leading `:`) from matching more than it.
+            let quoted: Vec<String> = paths
+                .iter()
+                .map(|path| format!("\":(literal){path}\""))
+                .collect();
+            format!(" -- {}", quoted.join(" "))
+        };
+        println!("  git -C \"{root}\" show --stat {sha}");
+        println!("  git -C \"{root}\" diff refs/ext4kit/{label}/base refs/ext4kit/{label}/head");
+        println!("  git -C \"{root}\" cherry-pick {sha}");
+        // `--binary` carries the blobs of binary files: without it `git diff`
+        // writes "Binary files differ" and the piped `git apply -3` cannot
+        // reconstruct them, so an image holding any binary asset would not
+        // apply.
+        // `~1` rather than `^`: cmd.exe reads a caret as its escape character,
+        // so `sha^ sha` would not be copy-pasteable there.
+        println!(
+            "  git -C \"{root}\" diff --binary {sha}~1 {sha}{restriction} \
+             | git -C \"{root}\" apply -3"
+        );
+    }
+    println!(
+        "Cleanup: the per-run scratch refs under refs/ext4kit/{label}/pending/ are already \
+         removed; refs/ext4kit/ is local to this clone, so git neither fetches nor pushes it."
+    );
 }
 
 /// Imports one addition: a host directory is merged into an existing image
@@ -977,6 +1182,60 @@ mod tests {
             Cli::try_parse_from(["ext4kit", "create", "--add", "source", flag, "output.img"])
                 .expect("the override parses without --track");
         }
+    }
+
+    #[test]
+    fn snapshot_switches_and_defaults_parse() {
+        let cli = Cli::try_parse_from([
+            "ext4kit",
+            "snapshot",
+            "--allow-unstable",
+            "--ignore-uuid",
+            "--max-blob-size",
+            "7",
+            "--max-total-size",
+            "9",
+            "--verbose",
+            "out.img",
+        ])
+        .unwrap();
+        let Command::Snapshot {
+            image,
+            allow_unstable,
+            ignore_uuid,
+            max_blob_size,
+            max_total_size,
+            verbose,
+        } = cli.command
+        else {
+            panic!("expected snapshot")
+        };
+        assert_eq!(image, PathBuf::from("out.img"));
+        assert!(allow_unstable);
+        assert!(ignore_uuid);
+        assert_eq!(max_blob_size, 7);
+        assert_eq!(max_total_size, Some(9));
+        assert!(verbose);
+
+        // The defaults are the create-time limits: 100 MiB per blob, and a
+        // total budget the dispatch takes from the image file's size.
+        let cli = Cli::try_parse_from(["ext4kit", "snapshot", "out.img"]).unwrap();
+        let Command::Snapshot {
+            allow_unstable,
+            ignore_uuid,
+            max_blob_size,
+            max_total_size,
+            verbose,
+            ..
+        } = cli.command
+        else {
+            panic!("expected snapshot")
+        };
+        assert!(!allow_unstable);
+        assert!(!ignore_uuid);
+        assert_eq!(max_blob_size, 100);
+        assert_eq!(max_total_size, None);
+        assert!(!verbose);
     }
 
     #[test]
