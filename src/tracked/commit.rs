@@ -221,7 +221,9 @@ impl NoteCounters {
 /// is unaffected.
 const NOTE_CAP: usize = 20;
 
-fn summarize(paths: &[String]) -> String {
+/// Comma-separates paths for a note, capped at [`NOTE_CAP`] with an ellipsis
+/// so a hostile tree cannot flood the report.
+pub(crate) fn summarize(paths: &[String]) -> String {
     let mut shown: Vec<&str> = paths.iter().take(NOTE_CAP).map(String::as_str).collect();
     if paths.len() > NOTE_CAP {
         shown.push("...");
@@ -428,7 +430,7 @@ fn rollback(
 }
 
 /// The comma-separated image targets in a commit message.
-fn mapping_targets(mappings: &[&Mapping]) -> String {
+pub(crate) fn mapping_targets(mappings: &[&Mapping]) -> String {
     mappings
         .iter()
         .map(|mapping| mapping.image.as_str())
@@ -458,7 +460,7 @@ fn write_repo_base(
 /// Writes one commit to `request.reference` and returns it with the scans
 /// it read. The base and every snapshot share this code; only the parent,
 /// the eol reference, the target ref and the message differ.
-fn write_repo_commit(
+pub(crate) fn write_repo_commit(
     reader: &ImageReader,
     repo: &Repo,
     mappings: &[&Mapping],

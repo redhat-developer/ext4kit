@@ -67,20 +67,71 @@ impl Repo {
     }
 
     /// Resolves `rev`, or `None` when it does not exist.
+    ///
+    /// `rev-parse --verify --quiet` exits 1 for an unknown revision but
+    /// also non-zero for a corrupt repository or a failed `-C`, so only
+    /// exit 1 is "not found"; anything else is a real error and must not
+    /// be mistaken for a missing object.
     pub fn rev_parse_optional(&self, rev: &str) -> Result<Option<String>> {
         let output = run(&self.root, &["rev-parse", "--verify", "--quiet", rev])?;
-        if !output.status.success() {
+        if output.status.success() {
+            return Ok(Some(
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            ));
+        }
+        if output.status.code() == Some(1) {
             return Ok(None);
         }
-        Ok(Some(
-            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        ))
+        bail!(
+            "cannot resolve {rev} in {}: {}",
+            self.root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    }
+
+    /// The tree object `rev` points at, as `rev^{tree}` resolves it. Two
+    /// commits with equal trees have nothing between them, which is how a
+    /// snapshot recognises an unchanged image.
+    pub fn tree_oid(&self, rev: &str) -> Result<String> {
+        self.rev_parse(&format!("{rev}^{{tree}}"))
+    }
+
+    /// Every ref under `prefix`, a full ref path ending in `/`, in git's
+    /// sorted order. Used to sweep the scratch refs a killed snapshot run
+    /// left behind.
+    pub fn refs_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let output = ensure_success(
+            run(&self.root, &["for-each-ref", "--format=%(refname)", prefix])?,
+            &format!("cannot list refs under {prefix}"),
+            &self.root,
+        )?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// How many commits in `range` (`<from>..<to>`) are not reachable from
+    /// `<from>`: the snapshot counter, so the message says which snapshot
+    /// of the chain this is.
+    pub fn rev_list_count(&self, range: &str) -> Result<u64> {
+        let output = ensure_success(
+            run(&self.root, &["rev-list", "--count", range])?,
+            &format!("cannot count the commits in {range}"),
+            &self.root,
+        )?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.trim().parse().map_err(|error| {
+            anyhow!("git rev-list --count printed an unexpected value for {range}: {error}")
+        })
     }
 
     /// The `ls-tree -r -t` listing of `treeish`: every blob, symlink,
     /// gitlink and tree entry, the input for the ignore pruning guard and
-    /// the carry-forward rule. `None` for a treeish that does not exist
-    /// (an unborn repository's HEAD).
+    /// the carry-forward rule. A treeish that does not exist is an error;
+    /// callers resolve an unborn repository's HEAD themselves.
     pub fn ls_tree(&self, treeish: &str) -> Result<Vec<TreeEntry>> {
         let output = ensure_success(
             run(&self.root, &["ls-tree", "-r", "-t", "-z", treeish])?,
@@ -637,6 +688,62 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "the first generation survives"
+        );
+    }
+
+    #[test]
+    fn refs_with_prefix_lists_only_its_children() {
+        let Some((_directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let parent = repo.head_commit().unwrap().unwrap();
+        for name in ["refs/ext4kit/out/pending/a", "refs/ext4kit/out/pending/b"] {
+            let mut fast_import = FastImport::spawn(&repo.root).unwrap();
+            fast_import
+                .begin_commit(name, Some(&parent), "scratch", 1)
+                .unwrap();
+            fast_import.finish().unwrap();
+        }
+        assert_eq!(
+            repo.refs_with_prefix("refs/ext4kit/out/pending/").unwrap(),
+            vec![
+                "refs/ext4kit/out/pending/a".to_owned(),
+                "refs/ext4kit/out/pending/b".to_owned(),
+            ]
+        );
+        assert!(
+            repo.refs_with_prefix("refs/ext4kit/other/pending/")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rev_list_count_and_tree_oids_read_the_history() {
+        let Some((_directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let first = repo.head_commit().unwrap().unwrap();
+        fs::write(repo.root.join("b.txt"), "b\n").unwrap();
+        assert!(run(&repo.root, &["add", "-A"]).unwrap().status.success());
+        assert!(
+            run(&repo.root, &["commit", "--quiet", "-m", "second"])
+                .unwrap()
+                .status
+                .success()
+        );
+        let second = repo.head_commit().unwrap().unwrap();
+        assert_eq!(
+            repo.rev_list_count(&format!("{first}..{second}")).unwrap(),
+            1
+        );
+        assert_eq!(
+            repo.rev_list_count(&format!("{first}..{first}")).unwrap(),
+            0
+        );
+        assert_eq!(
+            repo.tree_oid("HEAD").unwrap(),
+            repo.rev_parse("HEAD^{tree}").unwrap()
         );
     }
 

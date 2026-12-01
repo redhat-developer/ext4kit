@@ -1,0 +1,875 @@
+//! Publishing one repository's snapshot.
+//!
+//! The commit is built into a per-run scratch ref
+//! (`refs/ext4kit/<label>/pending/<pid>-<random>`), so a killed run can
+//! never leave `head` half-updated: the scratch ref is swept at the next
+//! start and deleted on every exit path. Only after the build, the
+//! unchanged-tree check and every publication gate does one
+//! `update-ref --stdin` move `head` with a compare-and-swap.
+//!
+//! Publication is per repository; the run-level driver groups the
+//! mappings and collects one [`RepoReport`] per repository.
+//!
+//! Concurrent snapshot runs of the same label and repository are **not**
+//! supported: the start-up sweep owns every `pending/` ref of the label,
+//! so two live runs would delete each other's scratch refs. The
+//! compare-and-swap still protects `head` against any external mover of
+//! the ref, and [`RepoOutcome::Concurrent`] reports exactly that case.
+
+use super::{
+    SnapshotOptions,
+    gate::{self, Gate},
+};
+use crate::ext4::reader::ImageReader;
+use crate::host::git::Repo;
+use crate::tracked::{
+    Mapping,
+    commit::{self, BaseOptions, Budget, CommitRequest},
+    sidecar::RepoRecord,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use std::path::Path;
+
+/// What happened to one repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepoOutcome {
+    /// `head` moved to this commit.
+    Published(String),
+    /// The image held the same tree as the previous head, so nothing was
+    /// written and no ref moved.
+    NoChanges,
+    /// Another run moved `head` while this one was building.
+    Concurrent,
+    /// The snapshot was refused or could not be built; the message says
+    /// why.
+    Failed(String),
+}
+
+/// One repository's result, with the notes its build and gates produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoReport {
+    pub root: String,
+    pub outcome: RepoOutcome,
+    pub notes: Vec<String>,
+}
+
+/// The label's head ref, the tip of the snapshot chain.
+fn head_ref(label: &str) -> String {
+    format!("refs/ext4kit/{label}/head")
+}
+
+/// The label's base ref, the create-time commit the chain starts from.
+fn base_ref(label: &str) -> String {
+    format!("refs/ext4kit/{label}/base")
+}
+
+/// The namespace of the per-run scratch refs.
+fn pending_prefix(label: &str) -> String {
+    format!("refs/ext4kit/{label}/pending/")
+}
+
+/// Deletes a scratch ref when it goes out of scope, so every error path
+/// cleans up. The SHA is known once the commit exists; before that the
+/// ref is deleted by name (it cannot have been created by anyone else).
+struct ScratchRef<'a> {
+    repo: &'a Repo,
+    reference: String,
+    sha: Option<String>,
+}
+
+impl<'a> ScratchRef<'a> {
+    fn new(repo: &'a Repo, reference: String) -> Self {
+        Self {
+            repo,
+            reference,
+            sha: None,
+        }
+    }
+}
+
+impl Drop for ScratchRef<'_> {
+    fn drop(&mut self) {
+        // A cleanup failure must not fail a snapshot that already
+        // published; a leftover scratch ref is swept by the next run.
+        let _ = match &self.sha {
+            Some(sha) => self
+                .repo
+                .delete_refs_exact(&[(self.reference.clone(), sha.clone())]),
+            None => self.repo.delete_refs(std::slice::from_ref(&self.reference)),
+        };
+    }
+}
+
+/// Appends one repository's current image state to the label's chain and
+/// returns what happened.
+///
+/// `record` names the repository and the base commit create wrote;
+/// `mappings` are the sidecar mappings that live in this repository.
+/// `budget` is the run's byte budget, shared across every repository so a
+/// multi-repo run stays under one cap.
+/// Errors are repository-level failures (a build or git error); a refused
+/// gate is a [`RepoOutcome::Failed`] so the caller can still report the
+/// other repositories that did publish.
+pub fn snapshot_repo(
+    reader: &ImageReader,
+    record: &RepoRecord,
+    mappings: &[&Mapping],
+    image: &Path,
+    options: &SnapshotOptions,
+    budget: &mut Budget,
+) -> Result<RepoReport> {
+    let repo = Repo::at(record.root.as_str());
+    let mut notes = Vec::new();
+    let root = record.root.clone();
+    let report = |outcome, notes| RepoReport {
+        root: root.clone(),
+        outcome,
+        notes,
+    };
+
+    // A killed run can leave its scratch ref behind; the next run owns
+    // every pending ref of the label.
+    let stale = repo.refs_with_prefix(&pending_prefix(&options.label))?;
+    repo.delete_refs(&stale)?;
+
+    let head = head_ref(&options.label);
+    let base = base_ref(&options.label);
+    let head_at_start = repo.rev_parse_optional(&head)?;
+    // The base is both the counter's start and the eol anchor, so it is
+    // restored whenever the object survives, even when `head` exists:
+    // a user may delete the ref while keeping the object.
+    let base_sha = match repo.rev_parse_optional(&base)? {
+        Some(sha) => sha,
+        None => restore_base(&repo, &base, record)?,
+    };
+    let parent = head_at_start.clone().unwrap_or_else(|| base_sha.clone());
+    let eol_reference = repo.rev_parse_optional(&format!("{base_sha}^"))?;
+    let number = repo.rev_list_count(&format!("{base_sha}..{parent}"))? + 1;
+
+    let reference = format!(
+        "{}{}-{}",
+        pending_prefix(&options.label),
+        std::process::id(),
+        random_hex()?
+    );
+    let mut scratch = ScratchRef::new(&repo, reference.clone());
+    let request = CommitRequest {
+        parent: Some(parent.clone()),
+        eol_reference,
+        reference,
+        message: format!(
+            "snapshot {number} of {} ({})",
+            image_name(image),
+            commit::mapping_targets(mappings)
+        ),
+    };
+    let base_options = BaseOptions {
+        label: options.label.clone(),
+        include_ignored: options.include_ignored,
+        max_blob_bytes: options.max_blob_bytes,
+        max_total_bytes: options.max_total_bytes,
+        unix_time: options.unix_time,
+    };
+    let artifact = commit::write_repo_commit(
+        reader,
+        &repo,
+        mappings,
+        &base_options,
+        &request,
+        budget,
+        &mut notes,
+    )?;
+    let new = artifact.commit.clone();
+    scratch.sha = Some(new.clone());
+
+    if let Some(after_build) = &options.after_build {
+        after_build();
+    }
+
+    // An unchanged tree leaves `head` and every ref untouched.
+    if repo.tree_oid(&new)? == repo.tree_oid(&parent)? {
+        return Ok(report(RepoOutcome::NoChanges, notes));
+    }
+
+    // The gates re-read the image now, after the last content read and
+    // before the ref update. `--allow-unstable` still evaluates every
+    // gate; it only decides what to do with a fired one.
+    let state = reader.recheck_state()?;
+    let mut fired = gate::state_gates(&state, options.crash_recovery_ok);
+    if let Some(before_publish) = &options.before_publish
+        && !before_publish()
+    {
+        fired.push(Gate::BeforePublish);
+    }
+    let stability = gate::stability_gates(reader, &state, mappings, &artifact.scans)?;
+    fired.extend(stability.gates);
+    let changed = stability.changed_paths;
+    if !fired.is_empty() {
+        if !options.allow_unstable {
+            return Ok(report(
+                RepoOutcome::Failed(describe_gates(&fired, &changed)),
+                notes,
+            ));
+        }
+        for gate in &fired {
+            notes.push(format!("published despite a failed gate: {gate}"));
+        }
+        if !changed.is_empty() {
+            notes.push(format!(
+                "paths changed while they were being read: {}",
+                commit::summarize(&changed)
+            ));
+        }
+    }
+
+    // One compare-and-swap: `create` for a first snapshot, `update` with
+    // the expected old value once `head` exists. A concurrent mover makes
+    // the command fail, which is the concurrency signal, not an error.
+    let command = match &head_at_start {
+        Some(old) => format!("update {head} {new} {old}\n"),
+        None => format!("create {head} {new}\n"),
+    };
+    match repo.update_ref_stdin(&command) {
+        Ok(()) => Ok(report(RepoOutcome::Published(new), notes)),
+        Err(error) => {
+            let current = repo.rev_parse_optional(&head).with_context(|| {
+                format!(
+                    "the update of {head} failed ({error:#}) and its current value \
+                     could not be read"
+                )
+            })?;
+            if current != head_at_start {
+                Ok(report(RepoOutcome::Concurrent, notes))
+            } else {
+                Err(error.context(format!("cannot move {head} in {}", record.root)))
+            }
+        }
+    }
+}
+
+/// Restores `refs/ext4kit/<label>/base` from the SHA the sidecar records,
+/// failing when the object itself is gone.
+fn restore_base(repo: &Repo, base: &str, record: &RepoRecord) -> Result<String> {
+    let sha = record.base_commit.trim();
+    if sha.is_empty() {
+        bail!(
+            "the tracking sidecar records no base commit for {}",
+            record.root
+        );
+    }
+    // The sidecar is a file next to the image, not a field git validated;
+    // a corrupted value starting with `-` must not reach git as an option.
+    if !sha.chars().all(|character| character.is_ascii_hexdigit()) {
+        bail!(
+            "the tracking sidecar records an invalid base commit {sha:?} for {}",
+            record.root
+        );
+    }
+    // `rev-parse --verify` accepts a well-formed SHA without looking the
+    // object up; peeling it to a commit forces the lookup, so a garbage
+    // collected base is caught here instead of by `update-ref`.
+    let commit = repo
+        .rev_parse_optional(&format!("{sha}^{{commit}}"))?
+        .ok_or_else(|| {
+            anyhow!(
+                "the base commit {sha} recorded for {} no longer exists; re-create the \
+                 image with --track to start a new chain",
+                record.root
+            )
+        })?;
+    if let Err(error) = repo.update_ref_stdin(&format!("create {base} {commit}\n")) {
+        // Another run may have restored the same base between our read
+        // and our create; that is success, not a failure.
+        if repo.rev_parse_optional(base)?.as_deref() == Some(commit.as_str()) {
+            return Ok(commit);
+        }
+        return Err(error.context(format!("cannot restore {base} in {}", record.root)));
+    }
+    Ok(commit)
+}
+
+/// The gate text for a refusal, with the changed paths when the stability
+/// pass fired.
+fn describe_gates(gates: &[Gate], changed: &[String]) -> String {
+    let mut text = gates
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if !changed.is_empty() {
+        text.push_str(&format!(" (changed: {})", commit::summarize(changed)));
+    }
+    text
+}
+
+/// The image's file name, for the commit message.
+fn image_name(image: &Path) -> String {
+    image
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| image.display().to_string())
+}
+
+/// Sixteen hex digits of randomness for the per-run scratch ref.
+fn random_hex() -> Result<String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow!("cannot generate a scratch ref name: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext4::PosixMetadata;
+    use crate::ext4::format::EXT4_ROOT_INO;
+    use crate::host::git::git_available;
+    use crate::host::git::test_support::repo_fixture;
+    use crate::tracked::commit::{BaseOptions, write_base_refs};
+    use crate::tracked::{MappingKind, normalize_host_path};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Builds `files` under `/src` in an image called `name` inside
+    /// `directory`.
+    fn image_with(directory: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let mut builder = crate::ext4::test_support::fresh_builder().unwrap();
+        let meta = PosixMetadata::default();
+        let src = builder.mkdir(EXT4_ROOT_INO, "src", None).unwrap();
+        for (file, data) in files {
+            builder.add_file(src, file, data, &meta).unwrap();
+        }
+        let image = directory.join(name);
+        builder
+            .write_to_file(image.to_str().expect("a UTF-8 temp path"))
+            .unwrap();
+        image
+    }
+
+    struct Fixture {
+        directory: tempfile::TempDir,
+        repo: Repo,
+        mapping: Mapping,
+        record: RepoRecord,
+        image: PathBuf,
+    }
+
+    /// A repository with the given image content under `/src`, and the
+    /// base commit create would have written.
+    fn fixture(files: &[(&str, &[u8])]) -> Option<Fixture> {
+        let (directory, repo) = repo_fixture(&[("keep.txt", "k\n")])?;
+        let image = image_with(directory.path(), "out.img", files);
+        let root = normalize_host_path(directory.path());
+        let mapping = Mapping {
+            host: root.clone(),
+            image: "/src".to_owned(),
+            kind: MappingKind::Dir,
+            repo: Some(root.clone()),
+            repo_relative: String::new(),
+        };
+        let base_options = BaseOptions {
+            label: "out".to_owned(),
+            include_ignored: false,
+            max_blob_bytes: 1 << 20,
+            max_total_bytes: 1 << 20,
+            unix_time: 0,
+        };
+        let outcome = write_base_refs(&image, std::slice::from_ref(&mapping), &base_options)
+            .expect("the base is written");
+        let record = RepoRecord {
+            root,
+            base_commit: outcome.repos[0].base_commit.clone(),
+            dirty_at_create: false,
+        };
+        Some(Fixture {
+            directory,
+            repo,
+            mapping,
+            record,
+            image,
+        })
+    }
+
+    fn options() -> SnapshotOptions {
+        SnapshotOptions {
+            label: "out".to_owned(),
+            include_ignored: false,
+            max_blob_bytes: 1 << 20,
+            max_total_bytes: 1 << 20,
+            unix_time: 1_700_000_000,
+            allow_unstable: false,
+            crash_recovery_ok: false,
+            before_publish: None,
+            after_build: None,
+        }
+    }
+
+    fn snapshot(fixture: &Fixture, options: &SnapshotOptions) -> RepoReport {
+        let (reader, _state) = ImageReader::open(&fixture.image).unwrap();
+        let mut budget = Budget::new(options.max_total_bytes);
+        snapshot_repo(
+            &reader,
+            &fixture.record,
+            &[&fixture.mapping],
+            &fixture.image,
+            options,
+            &mut budget,
+        )
+        .expect("snapshot_repo succeeds")
+    }
+
+    fn published(report: RepoReport) -> String {
+        match report.outcome {
+            RepoOutcome::Published(sha) => sha,
+            other => panic!("expected a published snapshot, got {other:?}"),
+        }
+    }
+
+    /// Rewrites the fixture's image with new content, as an agent's work
+    /// would change it after create.
+    fn change_image(fixture: &Fixture, files: &[(&str, &[u8])]) {
+        image_with(fixture.directory.path(), "out.img", files);
+    }
+
+    fn message(repo: &Repo, sha: &str) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&repo.root)
+            .args(["log", "-1", "--format=%B", sha])
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn head(repo: &Repo) -> Option<String> {
+        repo.rev_parse_optional("refs/ext4kit/out/head").unwrap()
+    }
+
+    #[test]
+    fn the_first_snapshot_parents_on_the_base_and_the_next_chains() {
+        let Some(fixture) = fixture(&[("a.txt", b"a\n")]) else {
+            return;
+        };
+        // The base already holds this tree, so the image must change for
+        // the first snapshot to publish.
+        change_image(&fixture, &[("a.txt", b"a2\n")]);
+        let first = published(snapshot(&fixture, &options()));
+        assert_eq!(head(&fixture.repo), Some(first.clone()));
+        assert_eq!(
+            fixture.repo.rev_parse(&format!("{first}^")).unwrap(),
+            fixture.record.base_commit
+        );
+        assert_eq!(
+            message(&fixture.repo, &first),
+            "snapshot 1 of out.img (/src)"
+        );
+        assert!(
+            fixture
+                .repo
+                .refs_with_prefix("refs/ext4kit/out/pending/")
+                .unwrap()
+                .is_empty(),
+            "the scratch ref is removed after publishing"
+        );
+
+        // A changed image chains onto the first snapshot.
+        change_image(&fixture, &[("a.txt", b"a3\n")]);
+        let second = published(snapshot(&fixture, &options()));
+        assert_eq!(
+            fixture.repo.rev_parse(&format!("{second}^")).unwrap(),
+            first
+        );
+        assert_eq!(
+            message(&fixture.repo, &second),
+            "snapshot 2 of out.img (/src)"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_image_publishes_nothing() {
+        let Some(fixture) = fixture(&[("a.txt", b"a\n")]) else {
+            return;
+        };
+        change_image(&fixture, &[("a.txt", b"a2\n")]);
+        let first = published(snapshot(&fixture, &options()));
+        let report = snapshot(&fixture, &options());
+        assert_eq!(report.outcome, RepoOutcome::NoChanges);
+        assert_eq!(head(&fixture.repo), Some(first));
+        assert!(
+            fixture
+                .repo
+                .refs_with_prefix("refs/ext4kit/out/pending/")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_stale_scratch_ref_is_swept() {
+        let Some(fixture) = fixture(&[("a.txt", b"a\n")]) else {
+            return;
+        };
+        // Plant what a run killed before its compare-and-swap leaves.
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&fixture.repo.root)
+            .args([
+                "update-ref",
+                "refs/ext4kit/out/pending/9999-deadbeefdeadbeef",
+                "HEAD",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        change_image(&fixture, &[("a.txt", b"a2\n")]);
+        published(snapshot(&fixture, &options()));
+        assert!(
+            fixture
+                .repo
+                .refs_with_prefix("refs/ext4kit/out/pending/")
+                .unwrap()
+                .is_empty(),
+            "the next run sweeps the killed run's scratch ref"
+        );
+    }
+
+    #[test]
+    fn a_missing_base_is_restored_from_the_sidecar_sha() {
+        let Some(fixture) = fixture(&[("a.txt", b"a\n")]) else {
+            return;
+        };
+        change_image(&fixture, &[("a.txt", b"a2\n")]);
+        let first = published(snapshot(&fixture, &options()));
+        // The user deleted the base ref while the object survives.
+        fixture
+            .repo
+            .delete_refs(&["refs/ext4kit/out/base".to_owned()])
+            .unwrap();
+        assert!(
+            fixture
+                .repo
+                .rev_parse_optional("refs/ext4kit/out/base")
+                .unwrap()
+                .is_none()
+        );
+
+        image_with(fixture.directory.path(), "out.img", &[("a.txt", b"a3\n")]);
+        let second = published(snapshot(&fixture, &options()));
+        assert_eq!(
+            fixture.repo.rev_parse("refs/ext4kit/out/base").unwrap(),
+            fixture.record.base_commit,
+            "the base ref is restored to the create-time commit"
+        );
+        assert_eq!(
+            fixture.repo.rev_parse(&format!("{second}^")).unwrap(),
+            first
+        );
+    }
+
+    /// Deletes the base ref and returns the fixture, so a snapshot must
+    /// take the restore path.
+    fn fixture_without_base() -> Option<Fixture> {
+        let fixture = fixture(&[("a.txt", b"a\n")])?;
+        fixture
+            .repo
+            .delete_refs(&["refs/ext4kit/out/base".to_owned()])
+            .unwrap();
+        Some(fixture)
+    }
+
+    fn snapshot_error(fixture: &Fixture, record: &RepoRecord) -> String {
+        let (reader, _state) = ImageReader::open(&fixture.image).unwrap();
+        let mut budget = Budget::new(1 << 20);
+        let error = snapshot_repo(
+            &reader,
+            record,
+            &[&fixture.mapping],
+            &fixture.image,
+            &options(),
+            &mut budget,
+        )
+        .expect_err("the snapshot must fail");
+        format!("{error:#}")
+    }
+
+    #[test]
+    fn a_base_object_that_is_gone_is_reported() {
+        let Some(fixture) = fixture_without_base() else {
+            return;
+        };
+        let mut record = fixture.record.clone();
+        // A well-formed SHA that no object answers to: the sidecar's
+        // commit was garbage-collected.
+        record.base_commit = "0123456789abcdef0123456789abcdef01234567".to_owned();
+        let error = snapshot_error(&fixture, &record);
+        assert!(error.contains("no longer exists"), "{error}");
+    }
+
+    #[test]
+    fn a_sidecar_without_a_base_commit_is_reported() {
+        let Some(fixture) = fixture_without_base() else {
+            return;
+        };
+        let mut record = fixture.record.clone();
+        record.base_commit = String::new();
+        let error = snapshot_error(&fixture, &record);
+        assert!(error.contains("records no base commit"), "{error}");
+    }
+
+    #[test]
+    fn a_non_hex_base_commit_never_reaches_git_as_an_option() {
+        let Some(fixture) = fixture_without_base() else {
+            return;
+        };
+        let mut record = fixture.record.clone();
+        record.base_commit = "--all".to_owned();
+        let error = snapshot_error(&fixture, &record);
+        assert!(error.contains("invalid base commit"), "{error}");
+    }
+
+    #[test]
+    fn a_before_publish_refusal_publishes_nothing() {
+        let Some(fixture) = fixture(&[("a.txt", b"a\n")]) else {
+            return;
+        };
+        let mut options = options();
+        options.before_publish = Some(Box::new(|| false));
+        change_image(&fixture, &[("a.txt", b"a2\n")]);
+        let report = snapshot(&fixture, &options);
+        let RepoOutcome::Failed(reason) = report.outcome else {
+            panic!("expected a refusal, got {:?}", report.outcome);
+        };
+        assert!(reason.contains("before_publish"), "{reason}");
+        assert_eq!(head(&fixture.repo), None, "no head is created");
+        assert!(
+            fixture
+                .repo
+                .refs_with_prefix("refs/ext4kit/out/pending/")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn allow_unstable_publishes_and_records_the_gate() {
+        let Some(fixture) = fixture(&[("a.txt", b"a\n")]) else {
+            return;
+        };
+        change_image(&fixture, &[("a.txt", b"a2\n")]);
+        let mut options = options();
+        options.allow_unstable = true;
+        options.before_publish = Some(Box::new(|| false));
+        let report = snapshot(&fixture, &options);
+        let RepoOutcome::Published(sha) = report.outcome else {
+            panic!("--allow-unstable must publish, got {:?}", report.outcome);
+        };
+        assert_eq!(head(&fixture.repo), Some(sha));
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("published despite a failed gate")
+                    && note.contains("before_publish")),
+            "{:?}",
+            report.notes
+        );
+        assert!(
+            fixture
+                .repo
+                .refs_with_prefix("refs/ext4kit/out/pending/")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_head_moved_between_build_and_cas_is_concurrent() {
+        let Some(fixture) = fixture(&[("a.txt", b"a\n")]) else {
+            return;
+        };
+        change_image(&fixture, &[("a.txt", b"a2\n")]);
+        let first = published(snapshot(&fixture, &options()));
+        change_image(&fixture, &[("a.txt", b"moved\n")]);
+
+        // Another run moves head back to the base while this one builds.
+        let repo = fixture.repo.clone();
+        let base = fixture.record.base_commit.clone();
+        let moved_to = base.clone();
+        let mut options = options();
+        options.after_build = Some(Box::new(move || {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo.root)
+                .args(["update-ref", "refs/ext4kit/out/head", &moved_to])
+                .status()
+                .expect("git runs");
+            assert!(status.success());
+        }));
+        let report = snapshot(&fixture, &options);
+        assert_eq!(report.outcome, RepoOutcome::Concurrent);
+        assert_eq!(head(&fixture.repo), Some(base), "the mover's value wins");
+        assert_ne!(head(&fixture.repo), Some(first));
+        assert!(
+            fixture
+                .repo
+                .refs_with_prefix("refs/ext4kit/out/pending/")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// An initialized repository with no commit yet, to model an unborn
+    /// HEAD at create time.
+    fn unborn_repo(directory: &Path) -> Option<Repo> {
+        if !git_available() {
+            if std::env::var_os("EXT4KIT_REQUIRE_GIT").is_some() {
+                panic!("EXT4KIT_REQUIRE_GIT is set but git was not found");
+            }
+            eprintln!("note: git not found; skipping git-backed unit tests");
+            return None;
+        }
+        let repo = Repo::at(directory.to_owned());
+        let succeeds = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(directory)
+                .args(args)
+                .output()
+                .expect("git runs")
+                .status
+                .success()
+        };
+        assert!(succeeds(&["init", "--quiet"]));
+        assert!(succeeds(&["config", "user.email", "t@example.com"]));
+        assert!(succeeds(&["config", "user.name", "T"]));
+        assert!(succeeds(&["config", "commit.gpgsign", "false"]));
+        Some(repo)
+    }
+
+    #[test]
+    fn an_unborn_repository_publishes_without_an_eol_reference() {
+        let directory = tempfile::tempdir().unwrap();
+        let Some(repo) = unborn_repo(directory.path()) else {
+            return;
+        };
+        let image = image_with(directory.path(), "out.img", &[("a.txt", b"a\n")]);
+        let root = normalize_host_path(directory.path());
+        let mapping = Mapping {
+            host: root.clone(),
+            image: "/src".to_owned(),
+            kind: MappingKind::Dir,
+            repo: Some(root.clone()),
+            repo_relative: String::new(),
+        };
+        let base_options = BaseOptions {
+            label: "out".to_owned(),
+            include_ignored: false,
+            max_blob_bytes: 1 << 20,
+            max_total_bytes: 1 << 20,
+            unix_time: 0,
+        };
+        let outcome = write_base_refs(&image, std::slice::from_ref(&mapping), &base_options)
+            .expect("the base of an unborn repository is written");
+        let record = RepoRecord {
+            root,
+            base_commit: outcome.repos[0].base_commit.clone(),
+            dirty_at_create: false,
+        };
+        // The base commit has no parent: `base^` does not resolve.
+        assert!(
+            repo.rev_parse_optional(&format!("{}^", record.base_commit))
+                .unwrap()
+                .is_none()
+        );
+        // Change the image so there is something to publish.
+        image_with(directory.path(), "out.img", &[("a.txt", b"a2\n")]);
+
+        let (reader, _state) = ImageReader::open(&image).unwrap();
+        let mut budget = Budget::new(1 << 20);
+        let report = snapshot_repo(
+            &reader,
+            &record,
+            &[&mapping],
+            &image,
+            &options(),
+            &mut budget,
+        )
+        .expect("snapshot_repo succeeds");
+        let published = published(report);
+        assert_eq!(
+            repo.rev_parse(&format!("{published}^")).unwrap(),
+            record.base_commit
+        );
+    }
+
+    #[test]
+    fn a_sha256_repository_publishes() {
+        let directory = tempfile::tempdir().unwrap();
+        if !git_available() {
+            if std::env::var_os("EXT4KIT_REQUIRE_GIT").is_some() {
+                panic!("EXT4KIT_REQUIRE_GIT is set but git was not found");
+            }
+            eprintln!("note: git not found; skipping git-backed unit tests");
+            return;
+        }
+        let succeeds = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(directory.path())
+                .args(args)
+                .output()
+                .expect("git runs")
+                .status
+                .success()
+        };
+        assert!(succeeds(&["init", "--quiet", "--object-format=sha256"]));
+        assert!(succeeds(&["config", "user.email", "t@example.com"]));
+        assert!(succeeds(&["config", "user.name", "T"]));
+        assert!(succeeds(&["config", "commit.gpgsign", "false"]));
+        std::fs::write(directory.path().join("keep.txt"), "k\n").unwrap();
+        assert!(succeeds(&["add", "-A"]));
+        assert!(succeeds(&["commit", "--quiet", "-m", "init"]));
+
+        let image = image_with(directory.path(), "out.img", &[("a.txt", b"a\n")]);
+        let root = normalize_host_path(directory.path());
+        let mapping = Mapping {
+            host: root.clone(),
+            image: "/src".to_owned(),
+            kind: MappingKind::Dir,
+            repo: Some(root.clone()),
+            repo_relative: String::new(),
+        };
+        let base_options = BaseOptions {
+            label: "out".to_owned(),
+            include_ignored: false,
+            max_blob_bytes: 1 << 20,
+            max_total_bytes: 1 << 20,
+            unix_time: 0,
+        };
+        let outcome = write_base_refs(&image, std::slice::from_ref(&mapping), &base_options)
+            .expect("the base is written in a SHA-256 repository");
+        let record = RepoRecord {
+            root,
+            base_commit: outcome.repos[0].base_commit.clone(),
+            dirty_at_create: false,
+        };
+
+        // Change the image so there is something to publish.
+        image_with(directory.path(), "out.img", &[("a.txt", b"a2\n")]);
+
+        let (reader, _state) = ImageReader::open(&image).unwrap();
+        let mut budget = Budget::new(1 << 20);
+        let report = snapshot_repo(
+            &reader,
+            &record,
+            &[&mapping],
+            &image,
+            &options(),
+            &mut budget,
+        )
+        .expect("snapshot_repo succeeds in a SHA-256 repository");
+        let published = published(report);
+        assert_eq!(published.len(), 64, "a SHA-256 object id is 64 hex digits");
+    }
+}
