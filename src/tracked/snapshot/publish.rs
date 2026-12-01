@@ -17,7 +17,7 @@
 //! the ref, and [`RepoOutcome::Concurrent`] reports exactly that case.
 
 use super::{
-    SnapshotOptions,
+    RepoSettings, SnapshotOptions,
     gate::{self, Gate},
 };
 use crate::ext4::reader::ImageReader;
@@ -28,7 +28,10 @@ use crate::tracked::{
     sidecar::RepoRecord,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 /// What happened to one repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,12 +48,25 @@ pub enum RepoOutcome {
     Failed(String),
 }
 
-/// One repository's result, with the notes its build and gates produced.
+/// Where one repository's snapshot spent its time, for `--verbose`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepoPhases {
+    /// Walking the image and planning the commit.
+    pub scan: Duration,
+    /// Streaming blobs and writing the commit.
+    pub stream: Duration,
+    /// The unchanged-tree check, the gates and the compare-and-swap.
+    pub publish: Duration,
+}
+
+/// One repository's result, with the notes its build and gates produced
+/// and where its time went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoReport {
     pub root: String,
     pub outcome: RepoOutcome,
     pub notes: Vec<String>,
+    pub phases: RepoPhases,
 }
 
 /// The label's head ref, the tip of the snapshot chain.
@@ -104,9 +120,11 @@ impl Drop for ScratchRef<'_> {
 /// returns what happened.
 ///
 /// `record` names the repository and the base commit create wrote;
-/// `mappings` are the sidecar mappings that live in this repository.
-/// `budget` is the run's byte budget, shared across every repository so a
-/// multi-repo run stays under one cap.
+/// `mappings` are the sidecar mappings that live in this repository;
+/// `settings` are the sidecar facts every commit of this image shares (the
+/// label, the create-time `include_ignored`, and any run note such as a
+/// UUID mismatch). `budget` is the run's byte budget, shared across every
+/// repository so a multi-repo run stays under one cap.
 /// Errors are repository-level failures (a build or git error); a refused
 /// gate is a [`RepoOutcome::Failed`] so the caller can still report the
 /// other repositories that did publish.
@@ -115,25 +133,27 @@ pub fn snapshot_repo(
     record: &RepoRecord,
     mappings: &[&Mapping],
     image: &Path,
+    settings: &RepoSettings<'_>,
     options: &SnapshotOptions,
     budget: &mut Budget,
 ) -> Result<RepoReport> {
     let repo = Repo::at(record.root.as_str());
     let mut notes = Vec::new();
     let root = record.root.clone();
-    let report = |outcome, notes| RepoReport {
+    let report = |outcome, notes, phases| RepoReport {
         root: root.clone(),
         outcome,
         notes,
+        phases,
     };
 
     // A killed run can leave its scratch ref behind; the next run owns
     // every pending ref of the label.
-    let stale = repo.refs_with_prefix(&pending_prefix(&options.label))?;
+    let stale = repo.refs_with_prefix(&pending_prefix(settings.label))?;
     repo.delete_refs(&stale)?;
 
-    let head = head_ref(&options.label);
-    let base = base_ref(&options.label);
+    let head = head_ref(settings.label);
+    let base = base_ref(settings.label);
     let head_at_start = repo.rev_parse_optional(&head)?;
     // The base is both the counter's start and the eol anchor, so it is
     // restored whenever the object survives, even when `head` exists:
@@ -148,24 +168,29 @@ pub fn snapshot_repo(
 
     let reference = format!(
         "{}{}-{}",
-        pending_prefix(&options.label),
+        pending_prefix(settings.label),
         std::process::id(),
         random_hex()?
     );
     let mut scratch = ScratchRef::new(&repo, reference.clone());
+    let mut message = format!(
+        "snapshot {number} of {} ({})",
+        image_name(image),
+        commit::mapping_targets(mappings)
+    );
+    if let Some(note) = settings.message_note {
+        message.push_str("\n\n");
+        message.push_str(note);
+    }
     let request = CommitRequest {
         parent: Some(parent.clone()),
         eol_reference,
         reference,
-        message: format!(
-            "snapshot {number} of {} ({})",
-            image_name(image),
-            commit::mapping_targets(mappings)
-        ),
+        message,
     };
     let base_options = BaseOptions {
-        label: options.label.clone(),
-        include_ignored: options.include_ignored,
+        label: settings.label.to_owned(),
+        include_ignored: settings.include_ignored,
         max_blob_bytes: options.max_blob_bytes,
         max_total_bytes: options.max_total_bytes,
         unix_time: options.unix_time,
@@ -181,14 +206,21 @@ pub fn snapshot_repo(
     )?;
     let new = artifact.commit.clone();
     scratch.sha = Some(new.clone());
+    let mut phases = RepoPhases {
+        scan: artifact.scan,
+        stream: artifact.stream,
+        publish: Duration::ZERO,
+    };
 
     if let Some(after_build) = &options.after_build {
         after_build();
     }
+    let publish_started = Instant::now();
 
     // An unchanged tree leaves `head` and every ref untouched.
     if repo.tree_oid(&new)? == repo.tree_oid(&parent)? {
-        return Ok(report(RepoOutcome::NoChanges, notes));
+        phases.publish = publish_started.elapsed();
+        return Ok(report(RepoOutcome::NoChanges, notes, phases));
     }
 
     // The gates re-read the image now, after the last content read and
@@ -206,9 +238,11 @@ pub fn snapshot_repo(
     let changed = stability.changed_paths;
     if !fired.is_empty() {
         if !options.allow_unstable {
+            phases.publish = publish_started.elapsed();
             return Ok(report(
                 RepoOutcome::Failed(describe_gates(&fired, &changed)),
                 notes,
+                phases,
             ));
         }
         for gate in &fired {
@@ -230,7 +264,10 @@ pub fn snapshot_repo(
         None => format!("create {head} {new}\n"),
     };
     match repo.update_ref_stdin(&command) {
-        Ok(()) => Ok(report(RepoOutcome::Published(new), notes)),
+        Ok(()) => {
+            phases.publish = publish_started.elapsed();
+            Ok(report(RepoOutcome::Published(new), notes, phases))
+        }
         Err(error) => {
             let current = repo.rev_parse_optional(&head).with_context(|| {
                 format!(
@@ -239,7 +276,8 @@ pub fn snapshot_repo(
                 )
             })?;
             if current != head_at_start {
-                Ok(report(RepoOutcome::Concurrent, notes))
+                phases.publish = publish_started.elapsed();
+                Ok(report(RepoOutcome::Concurrent, notes, phases))
             } else {
                 Err(error.context(format!("cannot move {head} in {}", record.root)))
             }
@@ -392,15 +430,22 @@ mod tests {
 
     fn options() -> SnapshotOptions {
         SnapshotOptions {
-            label: "out".to_owned(),
-            include_ignored: false,
             max_blob_bytes: 1 << 20,
             max_total_bytes: 1 << 20,
             unix_time: 1_700_000_000,
             allow_unstable: false,
+            ignore_uuid: false,
             crash_recovery_ok: false,
             before_publish: None,
             after_build: None,
+        }
+    }
+
+    fn settings() -> RepoSettings<'static> {
+        RepoSettings {
+            label: "out",
+            include_ignored: false,
+            message_note: None,
         }
     }
 
@@ -412,6 +457,7 @@ mod tests {
             &fixture.record,
             &[&fixture.mapping],
             &fixture.image,
+            &settings(),
             options,
             &mut budget,
         )
@@ -586,6 +632,7 @@ mod tests {
             record,
             &[&fixture.mapping],
             &fixture.image,
+            &settings(),
             &options(),
             &mut budget,
         )
@@ -792,6 +839,7 @@ mod tests {
             &record,
             &[&mapping],
             &image,
+            &settings(),
             &options(),
             &mut budget,
         )
@@ -865,6 +913,7 @@ mod tests {
             &record,
             &[&mapping],
             &image,
+            &settings(),
             &options(),
             &mut budget,
         )

@@ -6,9 +6,9 @@
 //! keep going to stdout/stderr from here.
 
 use super::{
-    Mapping, MappingKind,
+    Mapping, MappingKind, canonical_normalized,
     commit::{self, BaseOptions},
-    normalize_host_path, relative_to,
+    normalize_host_path, relative_to, same_repository,
     sidecar::{self, RepoRecord, Sidecar},
 };
 use crate::ext4::reader::ImageReader;
@@ -326,22 +326,6 @@ fn default_label(output: &Path) -> String {
         || output.to_string_lossy().into_owned(),
         |stem| stem.to_string_lossy().into_owned(),
     )
-}
-
-/// `path` with symlinks and Windows 8.3/drive aliases resolved where the
-/// filesystem allows, normalized for comparison; the plain normalized
-/// spelling when canonicalization fails.
-fn canonical_normalized(path: &Path) -> String {
-    fs::canonicalize(path)
-        .map(|path| normalize_host_path(&path))
-        .unwrap_or_else(|_| normalize_host_path(path))
-}
-
-/// Whether two spellings name the same checkout. Git reports canonical
-/// paths while a mapping or sidecar written elsewhere may hold an 8.3 or
-/// aliased one, so compare the canonicalized, normalized forms.
-fn same_repository(left: &str, right: &str) -> bool {
-    canonical_normalized(Path::new(left)) == canonical_normalized(Path::new(right))
 }
 
 /// The host source's path relative to its repository root, normalized;

@@ -88,6 +88,22 @@ pub fn normalize_host_path(path: &Path) -> String {
     text
 }
 
+/// `path` with symlinks and Windows 8.3/drive aliases resolved where the
+/// filesystem allows, normalized for comparison; the plain normalized
+/// spelling when canonicalization fails.
+pub(crate) fn canonical_normalized(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .map(|path| normalize_host_path(&path))
+        .unwrap_or_else(|_| normalize_host_path(path))
+}
+
+/// Whether two spellings name the same checkout. Git reports canonical
+/// paths while a mapping or sidecar written elsewhere may hold an 8.3 or
+/// aliased one, so compare the canonicalized, normalized forms.
+pub(crate) fn same_repository(left: &str, right: &str) -> bool {
+    canonical_normalized(Path::new(left)) == canonical_normalized(Path::new(right))
+}
+
 /// `path` relative to `prefix`, without a leading separator; `None` when
 /// `path` is outside. Slash-separated paths only, whatever they mean to
 /// the caller: repo-relative git paths (`commit`), image targets and
