@@ -21,12 +21,13 @@
 
 pub mod gate;
 pub mod publish;
+pub mod report;
 
 use crate::ext4::reader::ImageReader;
 use crate::host::git::discover_repo;
 use crate::tracked::{
     Mapping,
-    commit::Budget,
+    commit::{Budget, NoteSummary},
     normalize_host_path, same_repository,
     sidecar::{self, RepoRecord, Sidecar},
 };
@@ -37,7 +38,9 @@ use std::{
 };
 
 pub use gate::{Gate, GateReport, stability_gates, state_gates};
-pub use publish::{PlannedChanges, RepoOutcome, RepoPhases, RepoReport, snapshot_repo};
+pub use publish::{
+    PlannedChanges, RepoChanges, RepoOutcome, RepoPhases, RepoReport, snapshot_repo,
+};
 
 /// The run-level switches of a snapshot.
 ///
@@ -314,6 +317,11 @@ fn failed(record: &RepoRecord, reason: &str) -> RepoReport {
         outcome: RepoOutcome::Failed(reason.to_owned()),
         notes: Vec::new(),
         phases: RepoPhases::default(),
+        gates: Vec::new(),
+        changed_paths: Vec::new(),
+        changes: RepoChanges::default(),
+        details: NoteSummary::default(),
+        unborn: false,
     }
 }
 

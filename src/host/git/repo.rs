@@ -341,13 +341,31 @@ impl Repo {
         Ok(output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty())
     }
 
-    /// Paths that differ between two commits, as lossy UTF-8 (`git diff
-    /// --name-only -z`). Advisory only: a path that is not valid UTF-8 is
-    /// lossily rendered and never matches the ASCII high-risk names.
+    /// Paths that differ between two commits, as lossy UTF-8 (`git
+    /// diff-tree --name-only -z`). Advisory only: a path that is not valid
+    /// UTF-8 is lossily rendered and never matches the ASCII high-risk
+    /// names.
+    ///
+    /// `diff-tree` is plumbing: it ignores the user's `diff.renames` and
+    /// `diff.external` configuration, so the listing is the same on every
+    /// machine and a `diff.external` driver can never fail the call.
     pub fn changed_paths(&self, from: &str, to: &str) -> Result<Vec<String>> {
         let output = ensure_success(
-            run(&self.root, &["diff", "--name-only", "-z", from, to])?,
-            "git diff failed",
+            run(
+                &self.root,
+                &[
+                    "diff-tree",
+                    "-r",
+                    "--no-commit-id",
+                    "--no-ext-diff",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    from,
+                    to,
+                ],
+            )?,
+            "git diff-tree failed",
             &self.root,
         )?;
         Ok(output
@@ -356,6 +374,57 @@ impl Repo {
             .filter(|path| !path.is_empty())
             .map(|path| String::from_utf8_lossy(path).into_owned())
             .collect())
+    }
+
+    /// Added, modified and deleted paths between two commits, as lossy
+    /// UTF-8 (`git diff-tree --name-status -z`).
+    ///
+    /// `diff-tree` is plumbing and `--no-renames` is explicit, so a
+    /// renamed path is always reported as the deletion and addition it is
+    /// instead of as an `R` record. The user's `diff.renames` (on by
+    /// default since git 2.9) therefore never pays for rename detection
+    /// just to have the caller split the pair again, a `diff.renames
+    /// copies` setting cannot add a `C` record for an unchanged file, and
+    /// `diff.external` is not consulted at all.
+    pub fn changes(&self, from: &str, to: &str) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+        let output = ensure_success(
+            run(
+                &self.root,
+                &[
+                    "diff-tree",
+                    "-r",
+                    "--no-commit-id",
+                    "--no-ext-diff",
+                    "--no-renames",
+                    "--name-status",
+                    "-z",
+                    from,
+                    to,
+                ],
+            )?,
+            "git diff-tree failed",
+            &self.root,
+        )?;
+        let mut added = Vec::new();
+        let mut modified = Vec::new();
+        let mut deleted = Vec::new();
+        let mut fields = output
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|field| !field.is_empty());
+        while let Some(status) = fields.next() {
+            let kind = status.first().copied().unwrap_or(b'?');
+            let Some(path) = fields.next() else {
+                break;
+            };
+            let path = String::from_utf8_lossy(path).into_owned();
+            match kind {
+                b'A' => added.push(path),
+                b'D' => deleted.push(path),
+                _ => modified.push(path),
+            }
+        }
+        Ok((added, modified, deleted))
     }
 
     /// Which of `entries` — `(mode, sha, raw path)` triples — git itself
@@ -744,6 +813,73 @@ mod tests {
         assert_eq!(
             repo.tree_oid("HEAD").unwrap(),
             repo.rev_parse("HEAD^{tree}").unwrap()
+        );
+    }
+
+    #[test]
+    fn changes_groups_added_modified_and_deleted_paths() {
+        let Some((_directory, repo)) = repo_fixture(&[("a.txt", "a\n"), ("gone.txt", "g\n")])
+        else {
+            return;
+        };
+        let first = repo.head_commit().unwrap().unwrap();
+        fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+        fs::write(repo.root.join("new.txt"), "n\n").unwrap();
+        fs::remove_file(repo.root.join("gone.txt")).unwrap();
+        assert!(run(&repo.root, &["add", "-A"]).unwrap().status.success());
+        assert!(
+            run(&repo.root, &["commit", "--quiet", "-m", "second"])
+                .unwrap()
+                .status
+                .success()
+        );
+        let second = repo.head_commit().unwrap().unwrap();
+        let (added, modified, deleted) = repo.changes(&first, &second).unwrap();
+        assert_eq!(added, vec!["new.txt".to_owned()]);
+        assert_eq!(modified, vec!["a.txt".to_owned()]);
+        assert_eq!(deleted, vec!["gone.txt".to_owned()]);
+    }
+
+    #[test]
+    fn changes_ignore_the_user_diff_configuration() {
+        let Some((_directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        // `diff.renames` is on by default since git 2.9 and `diff.external`
+        // is a porcelain-diff hook; neither may change the listing, and a
+        // rename must stay an add plus a delete instead of an `R` record.
+        for (name, value) in [
+            ("diff.renames", "copies"),
+            ("diff.external", "/nonexistent-ext-diff"),
+        ] {
+            assert!(
+                run(&repo.root, &["config", name, value])
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let first = repo.head_commit().unwrap().unwrap();
+        assert!(
+            run(&repo.root, &["mv", "a.txt", "b.txt"])
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            run(&repo.root, &["commit", "--quiet", "-m", "rename"])
+                .unwrap()
+                .status
+                .success()
+        );
+        let second = repo.head_commit().unwrap().unwrap();
+        let (added, modified, deleted) = repo.changes(&first, &second).unwrap();
+        assert_eq!(added, vec!["b.txt".to_owned()]);
+        assert_eq!(modified, Vec::<String>::new());
+        assert_eq!(deleted, vec!["a.txt".to_owned()]);
+        assert_eq!(
+            repo.changed_paths(&first, &second).unwrap(),
+            vec!["a.txt".to_owned(), "b.txt".to_owned()]
         );
     }
 
