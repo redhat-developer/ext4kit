@@ -230,18 +230,19 @@ pub fn uuid_hex(uuid: &[u8; 16]) -> String {
 /// refused: it cannot become a loose-ref file there.
 pub fn sanitize_label(label: &str) -> Result<String> {
     let lowered = label.to_lowercase();
-    let bad =
-        |c: char| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\');
+    // Only characters every shell reads literally: the label is
+    // interpolated, unquoted, into the copy-pasteable git commands the
+    // snapshot footer prints, where `$`, a backtick or `!` would otherwise
+    // expand or execute. This is the set the error message promises and
+    // the one `derived_label` produces.
+    let allowed = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-');
     if lowered.is_empty()
         || lowered.starts_with('.')
         || lowered.starts_with('-')
         || lowered.ends_with('.')
         || lowered.ends_with(".lock")
-        || lowered == "@"
-        || lowered.contains('/')
         || lowered.contains("..")
-        || lowered.contains("@{")
-        || lowered.chars().any(bad)
+        || !lowered.chars().all(allowed)
         || crate::tracked::names::is_windows_device_name(&lowered)
     {
         bail!(
@@ -387,6 +388,10 @@ mod tests {
     fn labels_are_lower_cased_and_checked() {
         assert_eq!(sanitize_label("Out").unwrap(), "out");
         assert_eq!(sanitize_label("sandbox-2").unwrap(), "sandbox-2");
+        assert_eq!(sanitize_label("v1.2_release-x").unwrap(), "v1.2_release-x");
+        // Unicode letters are alphanumeric and every shell reads them
+        // literally, so they stay usable.
+        assert_eq!(sanitize_label("Café").unwrap(), "café");
         for bad in [
             "",
             ".hidden",
@@ -404,6 +409,19 @@ mod tests {
             "star*",
             "bracket[",
             "back\\slash",
+            // The footer interpolates the label into shell commands, so a
+            // character the shell would interpret must never reach a ref.
+            "dollar$var",
+            "back`tick",
+            "bang!",
+            "semi;colon",
+            "quote\"d",
+            "single'q",
+            "amp&",
+            "pipe|",
+            "paren(",
+            "less<",
+            "plus+",
             "con",
             "aux",
             "com1",
@@ -441,6 +459,10 @@ mod tests {
             ("..", "image"),
             ("", "image"),
             ("we!rd@stuff", "we-rd-stuff"),
+            // Shell metacharacters reach neither path: derived labels map
+            // them to a dash and sanitize_label rejects them outright, so a
+            // filename like this can never put `$` into a ref.
+            ("my$img.img", "my-img.img"),
         ] {
             let derived = derived_label(raw);
             assert_eq!(derived, expected, "{raw}");

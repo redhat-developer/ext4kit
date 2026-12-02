@@ -29,6 +29,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::Write,
     path::Path,
+    time::{Duration, Instant},
 };
 
 /// Names whose changes get attention before apply at any depth: git reads
@@ -104,10 +105,15 @@ pub struct CommitRequest {
 
 /// What a commit run produced: the new commit and the scans it read. The
 /// scans carry the per-inode stability fields the publication gate
-/// re-reads before publishing a snapshot.
+/// re-reads before publishing a snapshot. The two durations split the run
+/// at the seam between planning and streaming, for `--verbose`.
 pub struct CommitArtifact {
     pub commit: String,
     pub scans: Vec<MappingScan>,
+    /// Time spent walking the image and planning the commit.
+    pub scan: Duration,
+    /// Time spent streaming blobs and writing the commit.
+    pub stream: Duration,
 }
 
 /// One entry bound for the commit, after ignore filtering.
@@ -605,6 +611,7 @@ pub(crate) fn write_repo_commit(
         })
         .collect();
 
+    let scan_started = Instant::now();
     let mut ignore = CheckIgnoreSession::new(&repo.root)?;
     let mut planned: Vec<PlannedMapping> = Vec::new();
     let mut scans: Vec<MappingScan> = Vec::new();
@@ -646,9 +653,11 @@ pub(crate) fn write_repo_commit(
             ));
         }
     }
+    let scan = scan_started.elapsed();
 
     // Attributes decide the conversion route; one batch for every
     // included regular file.
+    let stream_started = Instant::now();
     let file_paths: Vec<String> = planned
         .iter()
         .flat_map(|plan| plan.included.iter())
@@ -956,7 +965,12 @@ pub(crate) fn write_repo_commit(
         }
     }
     counters.flush(notes);
-    Ok(CommitArtifact { commit, scans })
+    Ok(CommitArtifact {
+        commit,
+        scans,
+        scan,
+        stream: stream_started.elapsed(),
+    })
 }
 
 /// Classifies one mapping's scan into included entries, carry-forward
