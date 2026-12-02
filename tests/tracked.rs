@@ -1598,6 +1598,69 @@ fn snapshot_without_a_sidecar_is_refused_with_the_documented_message() {
 }
 
 #[test]
+fn a_dry_run_lists_the_planned_changes_and_writes_nothing() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+
+    // A dry run plans the walk, not a diff: the unchanged image still
+    // lists its file, and no line claims a publication.
+    let stdout = snapshot_ok(&image, &["--dry-run"]);
+    assert!(
+        stdout.contains("dry run: would build a commit in"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("a.txt"), "{stdout}");
+    assert!(!stdout.contains("published "), "{stdout}");
+
+    // The agent added a file inside the VM, so a real run would publish.
+    let host = fixture.directory.path().join("b.txt");
+    fs::write(&host, "b\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/b.txt"]);
+
+    let refs_before = git_stdout(&fixture.repo, &["for-each-ref", "refs/ext4kit/"]);
+    let objects_before = git_stdout(&fixture.repo, &["count-objects", "-v"]);
+    let sidecar_before = fs::read(sidecar_path(&image)).unwrap();
+
+    let stdout = snapshot_ok(&image, &["--dry-run"]);
+    assert!(
+        stdout.contains("dry run: would build a commit in"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("b.txt"),
+        "the plan names the added file: {stdout}"
+    );
+    assert!(
+        !stdout.contains("published "),
+        "nothing published: {stdout}"
+    );
+
+    // The per-blob limit is part of the plan, like the real run's: with a
+    // zero-byte limit nothing is streamed and the files are reported over
+    // it, not silently previewed as written.
+    let stdout = snapshot_ok(&image, &["--dry-run", "--max-blob-size", "0"]);
+    assert!(stdout.contains("0 path(s) streamed"), "{stdout}");
+    assert!(stdout.contains("over the 0-byte blob limit"), "{stdout}");
+    assert!(stdout.contains("b.txt"), "{stdout}");
+
+    // A dry run is a pure read: no ref, no object, no sidecar change.
+    assert_eq!(
+        git_stdout(&fixture.repo, &["for-each-ref", "refs/ext4kit/"]),
+        refs_before
+    );
+    assert_eq!(
+        git_stdout(&fixture.repo, &["count-objects", "-v"]),
+        objects_before
+    );
+    assert_eq!(fs::read(sidecar_path(&image)).unwrap(), sidecar_before);
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+}
+
+#[test]
 fn a_failed_sidecar_write_removes_the_base_refs_in_every_repository() {
     if !git_ready() {
         return;

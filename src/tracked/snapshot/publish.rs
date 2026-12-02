@@ -25,6 +25,7 @@ use crate::host::git::Repo;
 use crate::tracked::{
     Mapping,
     commit::{self, BaseOptions, Budget, CommitRequest},
+    scan::EntryKind,
     sidecar::RepoRecord,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -43,9 +44,29 @@ pub enum RepoOutcome {
     NoChanges,
     /// Another run moved `head` while this one was building.
     Concurrent,
+    /// A dry run planned this commit without writing it.
+    Planned(PlannedChanges),
     /// The snapshot was refused or could not be built; the message says
     /// why.
     Failed(String),
+}
+
+/// What a dry run's commit plan holds. Paths are repo-relative, in walk
+/// order. The plan is the walk, not a diff against the parent, so an
+/// unchanged image still lists its files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlannedChanges {
+    /// Paths the plan would stream into the commit.
+    pub streamed: Vec<String>,
+    /// Regular files over the per-blob limit, which a real run leaves out
+    /// and keeps HEAD's version of where present.
+    pub over_limit: Vec<String>,
+    /// Paths whose parent-tree entry the commit would keep, because the
+    /// image could not supply them.
+    pub carried_forward: Vec<String>,
+    /// Mapped subtrees the commit would clear; the repository root is
+    /// implicit and never listed.
+    pub cleared: Vec<String>,
 }
 
 /// Where one repository's snapshot spent its time, for `--verbose`.
@@ -148,21 +169,50 @@ pub fn snapshot_repo(
     };
 
     // A killed run can leave its scratch ref behind; the next run owns
-    // every pending ref of the label.
-    let stale = repo.refs_with_prefix(&pending_prefix(settings.label))?;
-    repo.delete_refs(&stale)?;
+    // every pending ref of the label. A dry run changes nothing, so it
+    // leaves even a stale one in place.
+    if !options.dry_run {
+        let stale = repo.refs_with_prefix(&pending_prefix(settings.label))?;
+        repo.delete_refs(&stale)?;
+    }
 
     let head = head_ref(settings.label);
     let base = base_ref(settings.label);
     let head_at_start = repo.rev_parse_optional(&head)?;
     // The base is both the counter's start and the eol anchor, so it is
     // restored whenever the object survives, even when `head` exists:
-    // a user may delete the ref while keeping the object.
+    // a user may delete the ref while keeping the object. A dry run must
+    // not restore it, so it resolves the sidecar's SHA read-only.
     let base_sha = match repo.rev_parse_optional(&base)? {
         Some(sha) => sha,
+        None if options.dry_run => base_from_sidecar(&repo, record)?,
         None => restore_base(&repo, &base, record)?,
     };
     let parent = head_at_start.clone().unwrap_or_else(|| base_sha.clone());
+    let base_options = BaseOptions {
+        label: settings.label.to_owned(),
+        include_ignored: settings.include_ignored,
+        max_blob_bytes: options.max_blob_bytes,
+        max_total_bytes: options.max_total_bytes,
+        unix_time: options.unix_time,
+    };
+
+    if options.dry_run {
+        let plan = commit::plan_repo_commit(reader, &repo, mappings, &base_options, Some(&parent))?;
+        let changes = planned_changes(mappings, &plan.planned, options.max_blob_bytes);
+        let (planning_notes, scan) = plan.into_notes();
+        notes.extend(planning_notes);
+        return Ok(report(
+            RepoOutcome::Planned(changes),
+            notes,
+            RepoPhases {
+                scan,
+                stream: Duration::ZERO,
+                publish: Duration::ZERO,
+            },
+        ));
+    }
+
     let eol_reference = repo.rev_parse_optional(&format!("{base_sha}^"))?;
     let number = repo.rev_list_count(&format!("{base_sha}..{parent}"))? + 1;
 
@@ -187,13 +237,6 @@ pub fn snapshot_repo(
         eol_reference,
         reference,
         message,
-    };
-    let base_options = BaseOptions {
-        label: settings.label.to_owned(),
-        include_ignored: settings.include_ignored,
-        max_blob_bytes: options.max_blob_bytes,
-        max_total_bytes: options.max_total_bytes,
-        unix_time: options.unix_time,
     };
     let artifact = commit::write_repo_commit(
         reader,
@@ -285,9 +328,56 @@ pub fn snapshot_repo(
     }
 }
 
-/// Restores `refs/ext4kit/<label>/base` from the SHA the sidecar records,
-/// failing when the object itself is gone.
-fn restore_base(repo: &Repo, base: &str, record: &RepoRecord) -> Result<String> {
+/// Summarizes the plan a dry run would stream, in walk order. The per-blob
+/// limit is part of the plan even though the per-run budget is not: a file
+/// over it would be left out by the streaming half.
+fn planned_changes(
+    mappings: &[&Mapping],
+    planned: &[commit::PlannedMapping],
+    max_blob_bytes: u64,
+) -> PlannedChanges {
+    let mut changes = PlannedChanges::default();
+    for (mapping, plan) in mappings.iter().zip(planned) {
+        // A root mapping clears the whole tree; it is implicit, and
+        // printing it on every run would say nothing.
+        if plan.emit_delete
+            && !mapping.repo_relative.is_empty()
+            && !changes.cleared.contains(&mapping.repo_relative)
+        {
+            changes.cleared.push(mapping.repo_relative.clone());
+        }
+        for entry in &plan.included {
+            if entry.kind == EntryKind::File && entry.size > max_blob_bytes {
+                changes.over_limit.push(entry.repo_path.clone());
+            } else {
+                changes.streamed.push(entry.repo_path.clone());
+            }
+        }
+        changes
+            .carried_forward
+            .extend(plan.carry_forward.iter().cloned());
+    }
+    changes
+}
+
+/// Resolves the sidecar's base commit, failing when the object itself is
+/// gone. `rev-parse --verify` accepts a well-formed SHA without looking the
+/// object up; peeling it to a commit forces the lookup, so a garbage
+/// collected base is caught here instead of by `update-ref`.
+fn base_from_sidecar(repo: &Repo, record: &RepoRecord) -> Result<String> {
+    let sha = sidecar_base_sha(record)?;
+    repo.rev_parse_optional(&format!("{sha}^{{commit}}"))?
+        .ok_or_else(|| {
+            anyhow!(
+                "the base commit {sha} recorded for {} no longer exists; re-create the \
+                 image with --track to start a new chain",
+                record.root
+            )
+        })
+}
+
+/// The sidecar's base commit, validated as a SHA before it reaches git.
+fn sidecar_base_sha(record: &RepoRecord) -> Result<&str> {
     let sha = record.base_commit.trim();
     if sha.is_empty() {
         bail!(
@@ -303,18 +393,13 @@ fn restore_base(repo: &Repo, base: &str, record: &RepoRecord) -> Result<String> 
             record.root
         );
     }
-    // `rev-parse --verify` accepts a well-formed SHA without looking the
-    // object up; peeling it to a commit forces the lookup, so a garbage
-    // collected base is caught here instead of by `update-ref`.
-    let commit = repo
-        .rev_parse_optional(&format!("{sha}^{{commit}}"))?
-        .ok_or_else(|| {
-            anyhow!(
-                "the base commit {sha} recorded for {} no longer exists; re-create the \
-                 image with --track to start a new chain",
-                record.root
-            )
-        })?;
+    Ok(sha)
+}
+
+/// Restores `refs/ext4kit/<label>/base` from the SHA the sidecar records,
+/// failing when the object itself is gone.
+fn restore_base(repo: &Repo, base: &str, record: &RepoRecord) -> Result<String> {
+    let commit = base_from_sidecar(repo, record)?;
     if let Err(error) = repo.update_ref_stdin(&format!("create {base} {commit}\n")) {
         // Another run may have restored the same base between our read
         // and our create; that is success, not a failure.
@@ -438,6 +523,7 @@ mod tests {
             crash_recovery_ok: false,
             before_publish: None,
             after_build: None,
+            dry_run: false,
         }
     }
 
@@ -549,6 +635,51 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_dry_run_plans_without_writing_anything() {
+        let Some(fixture) = fixture_without_base() else {
+            return;
+        };
+        change_image(&fixture, &[("a.txt", b"a2\n")]);
+        let refs_before = fixture.repo.refs_with_prefix("refs/ext4kit/").unwrap();
+
+        let mut options = options();
+        options.dry_run = true;
+        let report = snapshot(&fixture, &options);
+        let RepoOutcome::Planned(changes) = report.outcome else {
+            panic!("expected a plan, got {:?}", report.outcome);
+        };
+        assert_eq!(changes.streamed, vec!["a.txt".to_owned()]);
+        assert!(changes.over_limit.is_empty(), "{changes:?}");
+        assert!(changes.carried_forward.is_empty(), "{changes:?}");
+        assert!(changes.cleared.is_empty(), "a root mapping is implicit");
+
+        assert_eq!(
+            fixture.repo.refs_with_prefix("refs/ext4kit/").unwrap(),
+            refs_before,
+            "a dry run restores no base and leaves no scratch ref"
+        );
+        assert!(
+            fixture
+                .repo
+                .rev_parse_optional("refs/ext4kit/out/base")
+                .unwrap()
+                .is_none(),
+            "the missing base ref is not restored"
+        );
+
+        // The per-blob limit is decided from the plan's own sizes, exactly
+        // as the streaming half decides it, so the preview never lists a
+        // file a real run would leave out.
+        options.max_blob_bytes = 1;
+        let report = snapshot(&fixture, &options);
+        let RepoOutcome::Planned(changes) = report.outcome else {
+            panic!("expected a plan, got {:?}", report.outcome);
+        };
+        assert!(changes.streamed.is_empty(), "{changes:?}");
+        assert_eq!(changes.over_limit, vec!["a.txt".to_owned()]);
     }
 
     #[test]

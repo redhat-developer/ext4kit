@@ -13,7 +13,7 @@ use ext4kit::{
             TrackedSource, TrackingFlags, finish_tracking, prepare_tracking, retire_old_tracking,
         },
         sidecar::Sidecar,
-        snapshot::{self, RepoOutcome, RepoReport, SnapshotOptions},
+        snapshot::{self, PlannedChanges, RepoOutcome, RepoReport, SnapshotOptions},
     },
     vfs::edit::{EntryAttributes, PathTest},
 };
@@ -139,6 +139,10 @@ enum Command {
         /// Print per-repository phase timings.
         #[arg(long)]
         verbose: bool,
+
+        /// Print the commit a snapshot would build and write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Change an image created by ext4kit in place, one operation per call.
@@ -329,6 +333,7 @@ fn main() -> ExitCode {
             max_blob_size,
             max_total_size,
             verbose,
+            dry_run,
         } => run_snapshot(
             &image,
             allow_unstable,
@@ -336,6 +341,7 @@ fn main() -> ExitCode {
             max_blob_size,
             max_total_size,
             verbose,
+            dry_run,
         ),
         Command::Edit { image, action } => run_edit(&image, action),
     };
@@ -490,6 +496,7 @@ fn run_snapshot(
     max_blob_size_mib: u64,
     max_total_size_mib: Option<u64>,
     verbose: bool,
+    dry_run: bool,
 ) -> anyhow::Result<ExitCode> {
     const MIB: u64 = 1024 * 1024;
     // The image bounds what one run may stream, so a sparse or crafted file
@@ -517,6 +524,7 @@ fn run_snapshot(
         crash_recovery_ok: false,
         before_publish: None,
         after_build: None,
+        dry_run,
     };
     let outcome = snapshot::snapshot(image, &options)?;
 
@@ -528,6 +536,9 @@ fn run_snapshot(
                 published.push((report, sha.as_str()));
             }
             RepoOutcome::NoChanges => println!("no changes in {}", report.root),
+            RepoOutcome::Planned(changes) => {
+                print_planned(&report.root, changes, options.max_blob_bytes)
+            }
             RepoOutcome::Concurrent => eprintln!(
                 "concurrent: {} (head moved while the snapshot was built; nothing was published)",
                 report.root
@@ -537,8 +548,13 @@ fn run_snapshot(
     }
     // An --allow-unstable run records the up-front gates here and in every
     // commit message; the per-repository notes already carry the late ones.
+    let gate_verb = if dry_run {
+        "would proceed"
+    } else {
+        "published"
+    };
     for gate in &outcome.gates {
-        eprintln!("warning: published despite a failed gate: {gate}");
+        eprintln!("warning: {gate_verb} despite a failed gate: {gate}");
     }
     for note in &outcome.notes {
         eprintln!("note: {note}");
@@ -558,7 +574,11 @@ fn run_snapshot(
                 report.phases.publish.as_secs_f32()
             );
         }
-        eprintln!("snapshot finished in {:.1}s", outcome.elapsed.as_secs_f32());
+        eprintln!(
+            "{} finished in {:.1}s",
+            if dry_run { "dry run" } else { "snapshot" },
+            outcome.elapsed.as_secs_f32()
+        );
     }
     if !published.is_empty() {
         print_snapshot_footer(&sidecar, &published);
@@ -568,6 +588,48 @@ fn run_snapshot(
         Some(error) => Err(error),
         None => Ok(ExitCode::SUCCESS),
     }
+}
+
+/// Prints one repository's dry-run plan: what the commit would stream into
+/// it, leave out and keep. Paths are capped the way the notes are, so a
+/// huge tree stays readable; the counts cover every path.
+fn print_planned(root: &str, changes: &PlannedChanges, max_blob_bytes: u64) {
+    let streamed = if changes.streamed.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", summarize_paths(&changes.streamed))
+    };
+    println!(
+        "dry run: would build a commit in {root}: {} path(s) streamed{streamed}",
+        changes.streamed.len()
+    );
+    if !changes.over_limit.is_empty() {
+        println!(
+            "  {} path(s) over the {max_blob_bytes}-byte blob limit, left out ({})",
+            changes.over_limit.len(),
+            summarize_paths(&changes.over_limit)
+        );
+    }
+    if !changes.carried_forward.is_empty() {
+        println!(
+            "  {} path(s) kept from HEAD ({})",
+            changes.carried_forward.len(),
+            summarize_paths(&changes.carried_forward)
+        );
+    }
+    if !changes.cleared.is_empty() {
+        println!("  clears {}", summarize_paths(&changes.cleared));
+    }
+}
+
+/// Comma-separates paths for a dry-run line, capped with an ellipsis.
+fn summarize_paths(paths: &[String]) -> String {
+    const CAP: usize = 20;
+    let mut shown: Vec<&str> = paths.iter().take(CAP).map(String::as_str).collect();
+    if paths.len() > CAP {
+        shown.push("...");
+    }
+    shown.join(", ")
 }
 
 /// Prints the git commands that review and apply the published snapshots.
@@ -1196,6 +1258,7 @@ mod tests {
             "--max-total-size",
             "9",
             "--verbose",
+            "--dry-run",
             "out.img",
         ])
         .unwrap();
@@ -1206,6 +1269,7 @@ mod tests {
             max_blob_size,
             max_total_size,
             verbose,
+            dry_run,
         } = cli.command
         else {
             panic!("expected snapshot")
@@ -1216,6 +1280,7 @@ mod tests {
         assert_eq!(max_blob_size, 7);
         assert_eq!(max_total_size, Some(9));
         assert!(verbose);
+        assert!(dry_run);
 
         // The defaults are the create-time limits: 100 MiB per blob, and a
         // total budget the dispatch takes from the image file's size.
@@ -1226,6 +1291,7 @@ mod tests {
             max_blob_size,
             max_total_size,
             verbose,
+            dry_run,
             ..
         } = cli.command
         else {
@@ -1236,6 +1302,7 @@ mod tests {
         assert_eq!(max_blob_size, 100);
         assert_eq!(max_total_size, None);
         assert!(!verbose);
+        assert!(!dry_run);
     }
 
     #[test]

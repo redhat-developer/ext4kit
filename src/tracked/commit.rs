@@ -126,6 +126,39 @@ pub struct PlannedEntry {
     pub symlink_target: Option<Vec<u8>>,
 }
 
+/// The planning half of one commit: the walk, the ignore queries and the
+/// notes they produced. A dry run stops here; a real run hands it to
+/// [`write_planned_commit`] to query the attributes, stream the blobs and
+/// write the commit, so both see exactly the same plan.
+pub(crate) struct CommitPlan {
+    parent_tree: ParentTree,
+    /// The top-most incompatible parent entries, owned so the plan outlives
+    /// the borrow of the listing they came from.
+    unrepresentable: Vec<TreeEntry>,
+    /// Raw paths of every incompatible parent entry.
+    incompatible_paths: HashSet<Vec<u8>>,
+    /// Indices into `parent_tree.listing`, sorted by raw path, of the
+    /// non-tree entries a subtree re-emit restores.
+    non_trees: Vec<usize>,
+    /// The top-most paths git refuses to re-create on this host.
+    rejected: HashSet<Vec<u8>>,
+    pub(crate) planned: Vec<PlannedMapping>,
+    scans: Vec<MappingScan>,
+    counters: NoteCounters,
+    notes: Vec<String>,
+    scan: Duration,
+}
+
+impl CommitPlan {
+    /// Consumes the plan for a run that never streams: the planning notes
+    /// with the per-path counters folded in, and how long planning took.
+    pub(crate) fn into_notes(mut self) -> (Vec<String>, Duration) {
+        let mut notes = std::mem::take(&mut self.notes);
+        self.counters.flush(&mut notes);
+        (notes, self.scan)
+    }
+}
+
 /// One mapping's contribution to the commit.
 pub struct PlannedMapping {
     /// The mapping root resolved and walked; `false` means the mapping is
@@ -475,14 +508,28 @@ pub(crate) fn write_repo_commit(
     budget: &mut Budget,
     notes: &mut Vec<String>,
 ) -> Result<CommitArtifact> {
-    let parent = request.parent.as_deref();
-    let eol_reference = request.eol_reference.as_deref();
+    let plan = plan_repo_commit(reader, repo, mappings, options, request.parent.as_deref())?;
+    write_planned_commit(
+        reader, repo, mappings, options, request, plan, budget, notes,
+    )
+}
+
+/// Walks the mappings and plans one commit against `parent` without
+/// writing anything: the state a dry run reports.
+pub(crate) fn plan_repo_commit(
+    reader: &ImageReader,
+    repo: &Repo,
+    mappings: &[&Mapping],
+    options: &BaseOptions,
+    parent: Option<&str>,
+) -> Result<CommitPlan> {
     let parent_tree = match parent {
         Some(parent) => ParentTree::from_entries(repo.ls_tree(parent)?),
         None => ParentTree::default(),
     };
 
     let mut counters = NoteCounters::default();
+    let mut notes = Vec::new();
 
     // Gitlinks under the mapped subtrees are re-emitted unchanged: the
     // D / deleteall would otherwise delete them, and the scan never adds
@@ -513,9 +560,9 @@ pub(crate) fn write_repo_commit(
     incompatible.sort_by(|a, b| a.raw_path.cmp(&b.raw_path));
     // Keyed by raw bytes: two distinct raw paths can share one lossy name,
     // and the compatible twin must still be re-emitted by name.
-    let incompatible_paths: HashSet<&[u8]> = incompatible
+    let incompatible_paths: HashSet<Vec<u8>> = incompatible
         .iter()
-        .map(|entry| entry.raw_path.as_slice())
+        .map(|entry| entry.raw_path.clone())
         .collect();
     // The top-most incompatible entries: a descendant of another entry is
     // carried by that ancestor's raw re-emit. The set of accepted raw
@@ -551,12 +598,18 @@ pub(crate) fn write_repo_commit(
     // accepting any of them means it accepts the directory's name too.
     // The non-tree entries are sorted once, so each probe is a binary
     // search plus its matches, not a scan of the whole parent tree.
-    let mut non_trees: Vec<&TreeEntry> = parent_tree
-        .listing
-        .iter()
-        .filter(|entry| !entry.is_tree())
+    let mut non_tree_indices: Vec<usize> = (0..parent_tree.listing.len())
+        .filter(|&index| !parent_tree.listing[index].is_tree())
         .collect();
-    non_trees.sort_by(|a, b| a.raw_path.cmp(&b.raw_path));
+    non_tree_indices.sort_by(|&a, &b| {
+        parent_tree.listing[a]
+            .raw_path
+            .cmp(&parent_tree.listing[b].raw_path)
+    });
+    let non_trees: Vec<&TreeEntry> = non_tree_indices
+        .iter()
+        .map(|&index| &parent_tree.listing[index])
+        .collect();
     let descendants_of = |tree: &TreeEntry| -> Vec<&TreeEntry> {
         let mut prefix = tree.raw_path.clone();
         prefix.push(b'/');
@@ -589,7 +642,7 @@ pub(crate) fn write_repo_commit(
     // either, or a subtree reference would restore what the note says is
     // deleted.
     let mut rejected: HashSet<Vec<u8>> = HashSet::new();
-    let unrepresentable: Vec<&TreeEntry> = unrepresentable
+    let unrepresentable: Vec<TreeEntry> = unrepresentable
         .into_iter()
         .filter(|entry| {
             let is_accepted = if entry.is_tree() {
@@ -609,6 +662,7 @@ pub(crate) fn write_repo_commit(
             }
             is_accepted
         })
+        .cloned()
         .collect();
 
     let scan_started = Instant::now();
@@ -625,7 +679,7 @@ pub(crate) fn write_repo_commit(
             &mut ignore,
             options,
             &mut counters,
-            notes,
+            &mut notes,
         )?);
         scans.push(scan);
     }
@@ -655,9 +709,59 @@ pub(crate) fn write_repo_commit(
     }
     let scan = scan_started.elapsed();
 
-    // Attributes decide the conversion route; one batch for every
-    // included regular file.
+    Ok(CommitPlan {
+        parent_tree,
+        unrepresentable,
+        incompatible_paths,
+        non_trees: non_tree_indices,
+        rejected,
+        planned,
+        scans,
+        counters,
+        notes,
+        scan,
+    })
+}
+
+/// Streams a planned commit into `request.reference`: the blobs, then the
+/// tree rows. A dry run never reaches this point, so it can write nothing.
+// The streaming half needs the same context as planning plus the plan,
+// the budget and the note list; the argument count is the clearest shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_planned_commit(
+    reader: &ImageReader,
+    repo: &Repo,
+    mappings: &[&Mapping],
+    options: &BaseOptions,
+    request: &CommitRequest,
+    plan: CommitPlan,
+    budget: &mut Budget,
+    notes: &mut Vec<String>,
+) -> Result<CommitArtifact> {
+    let CommitPlan {
+        parent_tree,
+        unrepresentable,
+        incompatible_paths,
+        non_trees: non_tree_indices,
+        rejected,
+        planned,
+        scans,
+        mut counters,
+        notes: mut planning_notes,
+        scan,
+    } = plan;
+    notes.append(&mut planning_notes);
+    let parent = request.parent.as_deref();
+    let eol_reference = request.eol_reference.as_deref();
+    let non_trees: Vec<&TreeEntry> = non_tree_indices
+        .iter()
+        .map(|&index| &parent_tree.listing[index])
+        .collect();
     let stream_started = Instant::now();
+
+    // Attributes decide the conversion route; one batch for every
+    // included regular file. Only the streaming half needs them, so a dry
+    // run never spawns check-attr.
     let file_paths: Vec<String> = planned
         .iter()
         .flat_map(|plan| plan.included.iter())
