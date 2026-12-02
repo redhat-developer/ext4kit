@@ -37,7 +37,7 @@ use std::{
 };
 
 pub use gate::{Gate, GateReport, stability_gates, state_gates};
-pub use publish::{RepoOutcome, RepoPhases, RepoReport, snapshot_repo};
+pub use publish::{PlannedChanges, RepoOutcome, RepoPhases, RepoReport, snapshot_repo};
 
 /// The run-level switches of a snapshot.
 ///
@@ -65,6 +65,9 @@ pub struct SnapshotOptions {
     pub before_publish: Option<Box<dyn Fn() -> bool>>,
     /// Test seam: runs after the commit build and before the gates.
     pub after_build: Option<Box<dyn Fn()>>,
+    /// Plan every repository and print the commit it would build, without
+    /// writing a ref or an object.
+    pub dry_run: bool,
 }
 
 /// The sidecar facts every repository of one image shares.
@@ -119,7 +122,8 @@ pub struct SnapshotOutcome {
 impl SnapshotOutcome {
     /// One aggregated error naming every repository that failed or whose
     /// `head` moved while its commit was being built, or `None` when every
-    /// repository published or had no changes.
+    /// repository published, had no changes or was only planned by a dry
+    /// run.
     ///
     /// Publication is per repository, so a caller reports the successes
     /// and this error together instead of stopping at the first failure.
@@ -136,7 +140,9 @@ impl SnapshotOutcome {
                     "{}: head moved while the snapshot was being built",
                     report.root
                 )),
-                RepoOutcome::Published(_) | RepoOutcome::NoChanges => None,
+                RepoOutcome::Published(_) | RepoOutcome::NoChanges | RepoOutcome::Planned(_) => {
+                    None
+                }
             })
             .collect();
         if problems.is_empty() {
@@ -161,6 +167,10 @@ impl SnapshotOutcome {
 /// refusal — a missing sidecar, a UUID mismatch without `--ignore-uuid`,
 /// a fired gate without `--allow-unstable`, an unreadable image — is an
 /// error and writes nothing.
+///
+/// With `options.dry_run`, every repository is planned and reported as
+/// [`RepoOutcome::Planned`] without writing a ref, an object or the
+/// sidecar.
 pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutcome> {
     let started = Instant::now();
     let sidecar = Sidecar::load(image)?;
@@ -484,6 +494,7 @@ mod tests {
             crash_recovery_ok: false,
             before_publish: None,
             after_build: None,
+            dry_run: false,
         }
     }
 
