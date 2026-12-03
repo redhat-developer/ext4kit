@@ -108,17 +108,25 @@ cargo run -- create --track --add C:\work\repo:/opt output.img
 
 Later, `ext4kit snapshot` turns the image's state into commits on
 `refs/ext4kit/<label>/head`, so the agent's work can be reviewed with
-`git diff` and applied with `git cherry-pick` (that command arrives with the
-next release; the create-time recording is in place). `--include-ignored`
-puts gitignored paths into the baseline and every snapshot of the label.
-Re-creating over a tracked image refuses unless the unsnapshotted changes are
-explicitly discarded (`--discard-unsnapshotted`), and never over an image that
-is still mounted (`--replace-mounted` exists only for a VM that crashed or was
-killed); both refusals hold with or without `--track`, and so does retiring
-the previous baseline refs under `refs/ext4kit/<label>/previous/<timestamp>/`.
-A sidecar whose recorded image UUID does not match the image is foreign (a
-copied sidecar, a wrapper mix-up): it is reported and removed, its refs are
-never moved, and a label it happens to use still collides.
+`git diff` and applied with `git cherry-pick`. `--include-ignored` puts
+gitignored paths into the baseline and every snapshot of the label.
+Re-creating over a tracked image takes a final snapshot of it first, so
+unsnapshotted work in the tracked paths is appended to the chain rather
+than refused, and the old refs then move to
+`refs/ext4kit/<label>/previous/<timestamp>/`. Only the paths recorded in
+the sidecar are snapshotted; changes elsewhere in the image are destroyed
+with it. When that snapshot cannot publish — the image is still mounted,
+its journal is not empty, a path changed while it was read, or a
+repository is unavailable — the re-create refuses unless
+`--discard-unsnapshotted` discards the work. `--replace-mounted` covers a
+crash that left the journal empty; a crash whose transactions were not
+replayed still needs a boot or `--discard-unsnapshotted`. Neither flag
+skips a final snapshot that can publish: they only override a refusal.
+Both refusals hold with or without `--track`, and so does retiring the
+previous baseline refs. A sidecar whose recorded image UUID does not match
+the image is foreign (a copied sidecar, a wrapper mix-up): it is reported
+and removed, its refs are never moved, and a label it happens to use still
+collides.
 
 ### Editing an image
 
