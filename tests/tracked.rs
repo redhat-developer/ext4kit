@@ -242,6 +242,19 @@ fn sidecar_exists(image: &Path) -> bool {
     sidecar_path(image).exists()
 }
 
+/// The snapshot report path of `image`.
+fn report_path(image: &Path) -> PathBuf {
+    let mut name = image.as_os_str().to_os_string();
+    name.push(".ext4kit-snapshot.json");
+    PathBuf::from(name)
+}
+
+/// The parsed snapshot report of `image`, which must exist.
+fn report(image: &Path) -> Value {
+    let text = fs::read_to_string(report_path(image)).expect("the report exists");
+    serde_json::from_str(&text).expect("the report is valid JSON")
+}
+
 /// The tracked subtree of a label's base commit, as `mode path sha` lines.
 fn base_entries(repo: &Path, label: &str) -> Vec<String> {
     git_stdout(
@@ -1605,6 +1618,10 @@ fn a_dry_run_lists_the_planned_changes_and_writes_nothing() {
     let fixture = fixture(&[("a.txt", "a\n")]);
     let image = fixture.image("out.img");
     create_ok(&fixture.repo, &[], &image);
+    // A real run writes the report; the dry runs below must leave it as it
+    // is instead of clobbering it with a preview.
+    snapshot_ok(&image, &[]);
+    let report_before = fs::read(report_path(&image)).expect("the real run writes the report");
 
     // A dry run plans the walk, not a diff: the unchanged image still
     // lists its file, and no line claims a publication.
@@ -1657,7 +1674,248 @@ fn a_dry_run_lists_the_planned_changes_and_writes_nothing() {
         objects_before
     );
     assert_eq!(fs::read(sidecar_path(&image)).unwrap(), sidecar_before);
+    assert_eq!(
+        fs::read(report_path(&image)).unwrap(),
+        report_before,
+        "a dry run does not overwrite the previous report"
+    );
     assert!(pending_refs(&fixture.repo, "out").is_empty());
+}
+
+#[test]
+fn the_snapshot_report_matches_the_text_listing() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    let host = fixture.directory.path().join("b.txt");
+    fs::write(&host, "b\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/b.txt"]);
+
+    let stdout = snapshot_ok(&image, &[]);
+    let head = git_stdout(&fixture.repo, &["rev-parse", "refs/ext4kit/out/head"]);
+    let report = report(&image);
+
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["label"], "out");
+    assert_eq!(report["dry_run"], false);
+    let repo = &report["repos"][0];
+    assert_eq!(repo["outcome"], "published");
+    assert_eq!(repo["commit"], head);
+    assert_eq!(repo["refs"]["head"], "refs/ext4kit/out/head");
+    assert_eq!(repo["refs"]["base"], "refs/ext4kit/out/base");
+    assert_eq!(repo["changes"]["included"], 1);
+    assert_eq!(repo["changes"]["added_paths"][0], "b.txt");
+    assert_eq!(repo["changes"]["deleted"], 0);
+    assert_eq!(repo["details"]["ignored"], 0);
+
+    // The text report names the same change the JSON records.
+    assert!(
+        stdout.lines().any(|line| line.trim() == "added b.txt"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a_large_added_directory_is_one_line_but_every_path_is_reported() {
+    if !git_ready() {
+        return;
+    }
+    const FILES: usize = 200;
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+
+    let modules = fixture.directory.path().join("node_modules");
+    fs::create_dir_all(&modules).unwrap();
+    for index in 0..FILES {
+        fs::write(
+            modules.join(format!("f{index:03}.txt")),
+            format!("{index}\n"),
+        )
+        .unwrap();
+    }
+    edit_ok(&image, &["add", &format!("{}:/opt/repo", arg(&modules))]);
+
+    let stdout = snapshot_ok(&image, &[]);
+    assert!(
+        stdout.contains("added node_modules/ — 200 files"),
+        "the text report collapses the directory: {stdout}"
+    );
+    assert!(
+        !stdout.contains("node_modules/f000.txt"),
+        "the individual paths are not printed: {stdout}"
+    );
+
+    // The JSON keeps every added path...
+    let report = report(&image);
+    let added = report["repos"][0]["changes"]["added_paths"]
+        .as_array()
+        .expect("the report lists added paths");
+    assert_eq!(
+        added.len(),
+        FILES,
+        "not {:?}",
+        report["repos"][0]["changes"]
+    );
+    assert!(
+        added
+            .iter()
+            .any(|path| path.as_str() == Some("node_modules/f199.txt")),
+        "{added:?}"
+    );
+    // ...and so does the commit.
+    let head = git_stdout(&fixture.repo, &["rev-parse", "refs/ext4kit/out/head"]);
+    let committed = git_stdout(&fixture.repo, &["ls-tree", "-r", "--name-only", &head]);
+    assert_eq!(
+        committed
+            .lines()
+            .filter(|path| path.starts_with("node_modules/"))
+            .count(),
+        FILES
+    );
+}
+
+#[test]
+fn an_unborn_repository_gets_the_apply_footer_instead_of_cherry_pick() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("keep.txt", "k\n")]);
+    let repo = fixture.directory.path().join("unborn");
+    fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["config", "user.email", "t@example.com"][..],
+        &["config", "user.name", "T"][..],
+        &["config", "commit.gpgsign", "false"][..],
+        &["config", "core.autocrlf", "false"][..],
+    ] {
+        git_ok(&repo, args);
+    }
+    let image = fixture.image("out.img");
+    let add = format!("{}:/opt", arg(&repo));
+    let output = ext4kit(&[
+        "create",
+        "--track",
+        "--add",
+        add.as_str(),
+        arg(&image).as_str(),
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let host = fixture.directory.path().join("a.txt");
+    fs::write(&host, "a\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/unborn/a.txt"]);
+
+    let output = snapshot(&image, &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !stdout.contains("cherry-pick"),
+        "an unborn repository has no HEAD to cherry-pick: {stdout}"
+    );
+    assert!(
+        stdout.contains("apply -3"),
+        "the diff/apply route is printed: {stdout}"
+    );
+    assert!(stderr.contains("no commits at create"), "{stderr}");
+
+    // The printed route applies the snapshot onto the empty working tree.
+    let head = git_stdout(&repo, &["rev-parse", "refs/ext4kit/out/head"]);
+    let diff = git(&repo, &["diff", "--binary", &format!("{head}~1"), &head]);
+    assert!(diff.status.success());
+    apply_diff(&repo, &diff.stdout);
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "a\n");
+}
+
+#[test]
+fn a_repository_dirty_at_create_gets_the_plain_apply_footer() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    // The baseline captures this uncommitted work, so cherry-pick would
+    // refuse to run over it later.
+    fs::write(fixture.repo.join("a.txt"), "changed\n").unwrap();
+    fs::write(fixture.repo.join("new.txt"), "new\n").unwrap();
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+
+    let host = fixture.directory.path().join("c.txt");
+    fs::write(&host, "c\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/c.txt"]);
+
+    let output = snapshot(&image, &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("uncommitted changes at create"),
+        "the footer warns about the dirty baseline: {stderr}"
+    );
+    assert!(stderr.contains("untracked at create"), "{stderr}");
+    assert!(stderr.contains("apply without"), "{stderr}");
+
+    let root = sidecar(&image)["repos"][0]["root"]
+        .as_str()
+        .expect("the sidecar records a root")
+        .to_owned();
+    let head = git_stdout(&fixture.repo, &["rev-parse", "refs/ext4kit/out/head"]);
+    let plain =
+        format!("  git -C \"{root}\" diff --binary {head}~1 {head} | git -C \"{root}\" apply");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.trim_end() == plain.trim_end()),
+        "the plain apply route is printed: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("git -C \"{root}\" cherry-pick {head}")),
+        "cherry-pick is still offered for a committed apply: {stdout}"
+    );
+
+    // The plain route applies the change over the dirty working tree.
+    let diff = git(
+        &fixture.repo,
+        &["diff", "--binary", &format!("{head}~1"), &head],
+    );
+    assert!(diff.status.success());
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(&fixture.repo)
+        .arg("apply")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("git apply runs");
+    child.stdin.take().unwrap().write_all(&diff.stdout).unwrap();
+    let applied = child.wait_with_output().unwrap();
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("c.txt")).unwrap(),
+        "c\n"
+    );
 }
 
 #[test]

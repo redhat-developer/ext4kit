@@ -12,13 +12,14 @@ use ext4kit::{
         create::{
             TrackedSource, TrackingFlags, finish_tracking, prepare_tracking, retire_old_tracking,
         },
+        names,
         sidecar::Sidecar,
-        snapshot::{self, PlannedChanges, RepoOutcome, RepoReport, SnapshotOptions},
+        snapshot::{self, PlannedChanges, RepoChanges, RepoOutcome, RepoReport, SnapshotOptions},
     },
     vfs::edit::{EntryAttributes, PathTest},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -527,12 +528,22 @@ fn run_snapshot(
         dry_run,
     };
     let outcome = snapshot::snapshot(image, &options)?;
+    // The JSON report is for the wrapper, not the person reading the
+    // terminal: a run that published has already done its work, so a
+    // report that cannot be written is a warning, never a failed snapshot.
+    // A dry run writes neither the report nor anything else: it is a pure
+    // read, so it must not clobber the previous run's report.
+    let report_path = snapshot::report::path_for(image);
+    if !dry_run && let Err(error) = snapshot::report::write(image, &sidecar, &outcome) {
+        eprintln!("warning: cannot write {}: {error:#}", report_path.display());
+    }
 
     let mut published: Vec<(&RepoReport, &str)> = Vec::new();
     for report in &outcome.repos {
         match &report.outcome {
             RepoOutcome::Published(sha) => {
                 println!("published {sha} in {}", report.root);
+                print_changes(&report.changes, &report_path);
                 published.push((report, sha.as_str()));
             }
             RepoOutcome::NoChanges => println!("no changes in {}", report.root),
@@ -590,6 +601,101 @@ fn run_snapshot(
     }
 }
 
+/// Prints the paths a published snapshot added, modified and deleted.
+/// A directory contributing many paths is one line with its count, the
+/// way `git status` folds an untracked tree; the JSON report and the
+/// commit keep every path. Paths come from an image an agent controls, so
+/// each line passes through `escape_display`: a control byte must never
+/// reach the terminal as an escape sequence.
+fn print_changes(changes: &RepoChanges, report_path: &Path) {
+    for (verb, paths) in [
+        ("added", &changes.added),
+        ("modified", &changes.modified),
+        ("deleted", &changes.deleted),
+    ] {
+        let lines = collapsed_lines(paths);
+        for line in lines.iter().take(CHANGE_LINES) {
+            println!("  {verb} {}", names::escape_display(line));
+        }
+        if lines.len() > CHANGE_LINES {
+            println!(
+                "  ... {} more {verb} path(s); see {}",
+                lines.len() - CHANGE_LINES,
+                report_path.display()
+            );
+        }
+    }
+}
+
+/// How many change lines the text report prints before pointing at the
+/// JSON for the rest.
+const CHANGE_LINES: usize = 50;
+
+/// A path list with every directory holding at least [`COLLAPSE_MIN`]
+/// paths collapsed into `dir/ — N files`. Display only.
+fn collapsed_lines(paths: &[String]) -> Vec<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for path in paths {
+        let mut end = path.len();
+        while let Some(position) = path[..end].rfind('/') {
+            *counts.entry(&path[..position]).or_default() += 1;
+            end = position;
+        }
+    }
+    let mut candidates: Vec<&str> = counts
+        .iter()
+        .filter(|(_, count)| **count >= COLLAPSE_MIN)
+        .map(|(directory, _)| *directory)
+        .collect();
+    // The shallowest directory covers its descendants, so a nested one
+    // is never named separately.
+    candidates.sort_by_key(|directory| (directory.matches('/').count(), *directory));
+    let mut collapsed: HashSet<&str> = HashSet::new();
+    for directory in candidates {
+        // Ancestors were inserted first (the sort is by depth), so a
+        // prefix lookup answers "is a collapsed ancestor above me?" in
+        // O(depth) instead of scanning every collapsed directory.
+        if collapsed_ancestor(&collapsed, directory).is_none() {
+            collapsed.insert(directory);
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mut emitted: HashSet<&str> = HashSet::new();
+    for path in paths {
+        match collapsed_ancestor(&collapsed, path) {
+            Some(directory) => {
+                if emitted.insert(directory) {
+                    lines.push(format!(
+                        "{directory}/ — {} files",
+                        counts.get(directory).copied().unwrap_or_default()
+                    ));
+                }
+            }
+            None => lines.push(path.clone()),
+        }
+    }
+    lines
+}
+
+/// How many paths a directory needs before the text report collapses it.
+const COLLAPSE_MIN: usize = 10;
+
+/// The collapsed directory strictly above `path`, if any. Git paths are
+/// `/`-separated, so walking the separators finds an ancestor in O(depth)
+/// hash lookups; collapsed entries are disjoint (no one is inside
+/// another), so at most one can match.
+fn collapsed_ancestor<'a>(collapsed: &HashSet<&'a str>, path: &str) -> Option<&'a str> {
+    let mut end = path.len();
+    while let Some(position) = path[..end].rfind('/') {
+        if let Some(directory) = collapsed.get(&path[..position]) {
+            return Some(*directory);
+        }
+        end = position;
+    }
+    None
+}
+
 /// Prints one repository's dry-run plan: what the commit would stream into
 /// it, leave out and keep. Paths are capped the way the notes are, so a
 /// huge tree stays readable; the counts cover every path.
@@ -623,13 +729,27 @@ fn print_planned(root: &str, changes: &PlannedChanges, max_blob_bytes: u64) {
 }
 
 /// Comma-separates paths for a dry-run line, capped with an ellipsis.
+/// Each path is escaped for the terminal: the image, not the user, chose
+/// these names.
 fn summarize_paths(paths: &[String]) -> String {
     const CAP: usize = 20;
-    let mut shown: Vec<&str> = paths.iter().take(CAP).map(String::as_str).collect();
+    let mut shown: Vec<String> = paths
+        .iter()
+        .take(CAP)
+        .map(|path| names::escape_display(path))
+        .collect();
     if paths.len() > CAP {
-        shown.push("...");
+        shown.push("...".to_owned());
     }
     shown.join(", ")
+}
+
+/// Prints a footer note on stderr after flushing stdout, so a caller that
+/// merges the streams or captures them through a pipe sees each note next
+/// to the command it refers to instead of above the whole footer.
+fn footer_note(text: &str) {
+    let _ = io::stdout().flush();
+    eprintln!("{text}");
 }
 
 /// Prints the git commands that review and apply the published snapshots.
@@ -671,7 +791,17 @@ fn print_snapshot_footer(sidecar: &Sidecar, published: &[(&RepoReport, &str)]) {
         };
         println!("  git -C \"{root}\" show --stat {sha}");
         println!("  git -C \"{root}\" diff refs/ext4kit/{label}/base refs/ext4kit/{label}/head");
-        println!("  git -C \"{root}\" cherry-pick {sha}");
+        // `cherry-pick` needs a HEAD. A repository that was unborn at
+        // create has none, so the diff/apply route below is the only way
+        // to turn its snapshot into the working tree.
+        if !report.unborn {
+            println!("  git -C \"{root}\" cherry-pick {sha}");
+        } else {
+            footer_note(&format!(
+                "note: {root} had no commits at create, so there is no HEAD to cherry-pick \
+                 onto; use the diff/apply command below"
+            ));
+        }
         // `--binary` carries the blobs of binary files: without it `git diff`
         // writes "Binary files differ" and the piped `git apply -3` cannot
         // reconstruct them, so an image holding any binary asset would not
@@ -682,6 +812,34 @@ fn print_snapshot_footer(sidecar: &Sidecar, published: &[(&RepoReport, &str)]) {
             "  git -C \"{root}\" diff --binary {sha}~1 {sha}{restriction} \
              | git -C \"{root}\" apply -3"
         );
+        // A repository dirty at create already has local changes, which
+        // cherry-pick refuses to overwrite; files untracked at create need
+        // the plain (non-3-way) apply route.
+        let dirty = sidecar
+            .repos
+            .iter()
+            .find(|record| record.root == *root)
+            .is_some_and(|record| record.dirty_at_create);
+        if dirty {
+            // An unborn repository has no cherry-pick line to warn about,
+            // so the note only names the route that is actually printed.
+            let cherry_pick = if report.unborn {
+                String::new()
+            } else {
+                " Commit or stash them before `git cherry-pick`, which refuses to \
+                 overwrite local changes."
+                    .to_owned()
+            };
+            footer_note(&format!(
+                "note: {root} had uncommitted changes at create.{cherry_pick} For files \
+                 that were untracked at create and are still uncommitted, apply without \
+                 `-3`:"
+            ));
+            println!(
+                "  git -C \"{root}\" diff --binary {sha}~1 {sha}{restriction} \
+                 | git -C \"{root}\" apply"
+            );
+        }
     }
     println!(
         "Cleanup: the per-run scratch refs under refs/ext4kit/{label}/pending/ are already \
@@ -1110,13 +1268,48 @@ fn reject_target_collisions(
 #[cfg(test)]
 mod tests {
     use super::{
-        Addition, Cli, Command, EditAction, PathTest, RequestedTransport, destination_directories,
-        local_image_size_mib, output_image_size_mib, parse_add, parse_mode, parse_owner,
-        reject_target_collisions, requested_transport,
+        Addition, COLLAPSE_MIN, Cli, Command, EditAction, PathTest, RequestedTransport,
+        collapsed_lines, destination_directories, local_image_size_mib, output_image_size_mib,
+        parse_add, parse_mode, parse_owner, reject_target_collisions, requested_transport,
+        summarize_paths,
     };
     use clap::Parser;
     use ext4kit::oci::local::Engine;
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn planned_paths_are_escaped_for_the_terminal() {
+        // The image chooses these names; an ANSI escape must not reach a
+        // terminal as an escape sequence.
+        let escaped = summarize_paths(&["a\x1b[31mred\x1b[0m".to_owned()]);
+        assert!(!escaped.contains('\u{1b}'), "{escaped}");
+        assert!(escaped.contains("\\x1b"), "{escaped}");
+    }
+
+    #[test]
+    fn change_lists_collapse_only_large_directories() {
+        let paths = |count: usize, prefix: &str| -> Vec<String> {
+            (0..count)
+                .map(|index| format!("{prefix}/f{index}.txt"))
+                .collect()
+        };
+        // At the threshold a directory is one line with its count.
+        assert_eq!(
+            collapsed_lines(&paths(COLLAPSE_MIN, "node_modules")),
+            vec![format!("node_modules/ — {COLLAPSE_MIN} files")]
+        );
+        // Below it every path stays individual, as does a root-level file.
+        let mut input = paths(COLLAPSE_MIN - 1, "src");
+        let mut expected = input.clone();
+        input.push("README.md".to_owned());
+        expected.push("README.md".to_owned());
+        assert_eq!(collapsed_lines(&input), expected);
+        // The shallowest directory covers its descendants.
+        assert_eq!(
+            collapsed_lines(&paths(COLLAPSE_MIN, "src/gen")),
+            vec![format!("src/ — {COLLAPSE_MIN} files")]
+        );
+    }
 
     #[test]
     fn accepts_explicit_image_size() {

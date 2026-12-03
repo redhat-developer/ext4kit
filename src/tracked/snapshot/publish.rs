@@ -24,7 +24,7 @@ use crate::ext4::reader::ImageReader;
 use crate::host::git::Repo;
 use crate::tracked::{
     Mapping,
-    commit::{self, BaseOptions, Budget, CommitRequest},
+    commit::{self, BaseOptions, Budget, CommitRequest, NoteSummary},
     scan::EntryKind,
     sidecar::RepoRecord,
 };
@@ -80,6 +80,15 @@ pub struct RepoPhases {
     pub publish: Duration,
 }
 
+/// What one repository's snapshot changed, between the parent commit and
+/// the commit it built. Repo-relative paths in git's sorted order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoChanges {
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
 /// One repository's result, with the notes its build and gates produced
 /// and where its time went.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +97,21 @@ pub struct RepoReport {
     pub outcome: RepoOutcome,
     pub notes: Vec<String>,
     pub phases: RepoPhases,
+    /// The gates that fired for this repository. The up-front gates are
+    /// known before the walk and live in `SnapshotOutcome::gates`; these
+    /// are the ones that fired after the commit was built.
+    pub gates: Vec<Gate>,
+    /// Image paths the stability check found changed.
+    pub changed_paths: Vec<String>,
+    /// The paths the built commit adds, modifies and deletes. Empty for a
+    /// dry run (its plan is in [`RepoOutcome::Planned`]) and for an
+    /// unchanged tree.
+    pub changes: RepoChanges,
+    /// The structured categories behind `notes`, for the JSON report.
+    pub details: NoteSummary,
+    /// The label's base commit has no parent, so the repository had no
+    /// commits at create and `cherry-pick` has no HEAD to apply onto.
+    pub unborn: bool,
 }
 
 /// The label's head ref, the tip of the snapshot chain.
@@ -161,12 +185,6 @@ pub fn snapshot_repo(
     let repo = Repo::at(record.root.as_str());
     let mut notes = Vec::new();
     let root = record.root.clone();
-    let report = |outcome, notes, phases| RepoReport {
-        root: root.clone(),
-        outcome,
-        notes,
-        phases,
-    };
 
     // A killed run can leave its scratch ref behind; the next run owns
     // every pending ref of the label. A dry run changes nothing, so it
@@ -189,6 +207,28 @@ pub fn snapshot_repo(
         None => restore_base(&repo, &base, record)?,
     };
     let parent = head_at_start.clone().unwrap_or_else(|| base_sha.clone());
+    // `base^` is the fixed eol tree, and its absence is also how the
+    // footer knows the repository had no commits at create. Resolved
+    // read-only here so a dry run can report it too.
+    let eol_reference = repo.rev_parse_optional(&format!("{base_sha}^"))?;
+    let unborn = eol_reference.is_none();
+    let report = |outcome: RepoOutcome,
+                  notes: Vec<String>,
+                  phases: RepoPhases,
+                  gates: Vec<Gate>,
+                  changed_paths: Vec<String>,
+                  changes: RepoChanges,
+                  details: NoteSummary| RepoReport {
+        root: root.clone(),
+        outcome,
+        notes,
+        phases,
+        gates,
+        changed_paths,
+        changes,
+        details,
+        unborn,
+    };
     let base_options = BaseOptions {
         label: settings.label.to_owned(),
         include_ignored: settings.include_ignored,
@@ -200,7 +240,7 @@ pub fn snapshot_repo(
     if options.dry_run {
         let plan = commit::plan_repo_commit(reader, &repo, mappings, &base_options, Some(&parent))?;
         let changes = planned_changes(mappings, &plan.planned, options.max_blob_bytes);
-        let (planning_notes, scan) = plan.into_notes();
+        let (planning_notes, scan, details) = plan.into_notes();
         notes.extend(planning_notes);
         return Ok(report(
             RepoOutcome::Planned(changes),
@@ -210,10 +250,13 @@ pub fn snapshot_repo(
                 stream: Duration::ZERO,
                 publish: Duration::ZERO,
             },
+            Vec::new(),
+            Vec::new(),
+            RepoChanges::default(),
+            details,
         ));
     }
 
-    let eol_reference = repo.rev_parse_optional(&format!("{base_sha}^"))?;
     let number = repo.rev_list_count(&format!("{base_sha}..{parent}"))? + 1;
 
     let reference = format!(
@@ -248,6 +291,7 @@ pub fn snapshot_repo(
         &mut notes,
     )?;
     let new = artifact.commit.clone();
+    let details = artifact.notes;
     scratch.sha = Some(new.clone());
     let mut phases = RepoPhases {
         scan: artifact.scan,
@@ -263,8 +307,33 @@ pub fn snapshot_repo(
     // An unchanged tree leaves `head` and every ref untouched.
     if repo.tree_oid(&new)? == repo.tree_oid(&parent)? {
         phases.publish = publish_started.elapsed();
-        return Ok(report(RepoOutcome::NoChanges, notes, phases));
+        return Ok(report(
+            RepoOutcome::NoChanges,
+            notes,
+            phases,
+            Vec::new(),
+            Vec::new(),
+            RepoChanges::default(),
+            details,
+        ));
     }
+    // The report's change list is advisory: a corrupt or unreachable git
+    // object must not cost the ref the run is about to publish. The
+    // listing itself is plumbing (`diff-tree`), so no user diff
+    // configuration can fail it.
+    let changes = match repo.changes(&parent, &new) {
+        Ok((added, modified, deleted)) => RepoChanges {
+            added,
+            modified,
+            deleted,
+        },
+        Err(error) => {
+            notes.push(format!(
+                "the paths the commit changed could not be listed ({error:#})"
+            ));
+            RepoChanges::default()
+        }
+    };
 
     // The gates re-read the image now, after the last content read and
     // before the ref update. `--allow-unstable` still evaluates every
@@ -286,6 +355,10 @@ pub fn snapshot_repo(
                 RepoOutcome::Failed(describe_gates(&fired, &changed)),
                 notes,
                 phases,
+                fired,
+                changed,
+                changes,
+                details,
             ));
         }
         for gate in &fired {
@@ -309,7 +382,15 @@ pub fn snapshot_repo(
     match repo.update_ref_stdin(&command) {
         Ok(()) => {
             phases.publish = publish_started.elapsed();
-            Ok(report(RepoOutcome::Published(new), notes, phases))
+            Ok(report(
+                RepoOutcome::Published(new),
+                notes,
+                phases,
+                fired,
+                changed,
+                changes,
+                details,
+            ))
         }
         Err(error) => {
             let current = repo.rev_parse_optional(&head).with_context(|| {
@@ -320,7 +401,15 @@ pub fn snapshot_repo(
             })?;
             if current != head_at_start {
                 phases.publish = publish_started.elapsed();
-                Ok(report(RepoOutcome::Concurrent, notes, phases))
+                Ok(report(
+                    RepoOutcome::Concurrent,
+                    notes,
+                    phases,
+                    fired,
+                    changed,
+                    changes,
+                    details,
+                ))
             } else {
                 Err(error.context(format!("cannot move {head} in {}", record.root)))
             }

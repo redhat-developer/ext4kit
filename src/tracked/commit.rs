@@ -110,6 +110,8 @@ pub struct CommitRequest {
 pub struct CommitArtifact {
     pub commit: String,
     pub scans: Vec<MappingScan>,
+    /// The structured categories the run's notes recorded, for the report.
+    pub notes: NoteSummary,
     /// Time spent walking the image and planning the commit.
     pub scan: Duration,
     /// Time spent streaming blobs and writing the commit.
@@ -151,11 +153,13 @@ pub(crate) struct CommitPlan {
 
 impl CommitPlan {
     /// Consumes the plan for a run that never streams: the planning notes
-    /// with the per-path counters folded in, and how long planning took.
-    pub(crate) fn into_notes(mut self) -> (Vec<String>, Duration) {
+    /// with the per-path counters folded in, the structured categories
+    /// they came from, and how long planning took.
+    pub(crate) fn into_notes(mut self) -> (Vec<String>, Duration, NoteSummary) {
+        let summary = self.counters.summary();
         let mut notes = std::mem::take(&mut self.notes);
         self.counters.flush(&mut notes);
-        (notes, self.scan)
+        (notes, self.scan, summary)
     }
 }
 
@@ -169,35 +173,152 @@ pub struct PlannedMapping {
     pub carry_forward: Vec<String>,
 }
 
-/// Per-path notes collapsed into list-level counts with a bounded path
-/// list, so a hostile or huge tree can neither flood the output nor make
-/// the run's memory grow with it; the tree itself is unaffected.
+/// The category of a collapsed note, so a report can group paths without
+/// parsing the human-readable legend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoteKind {
+    /// A name the image could not render, or a path the image could not
+    /// read.
+    Corrupted,
+    /// A name that cannot exist on this host, or that git refuses to
+    /// re-create here.
+    Incompatible,
+    /// A name that exists but is not portable to Windows.
+    Portability,
+    /// A path that never enters a git tree (a `.git` alias or a nested
+    /// repository boundary).
+    GitPath,
+    /// A `.gitattributes`, `.gitmodules`, `.envrc` or build entry point.
+    HighRisk,
+    /// Two names a case-insensitive checkout cannot hold together.
+    CaseCollision,
+    /// A path git cannot represent at all (a device, FIFO or socket).
+    Unrepresentable,
+    /// A file over the per-blob limit.
+    Oversized,
+    /// A file whose length moved while the run read it.
+    LengthMismatch,
+    #[default]
+    Other,
+}
+
+impl NoteKind {
+    /// The stable slug the JSON report uses.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Corrupted => "corrupted",
+            Self::Incompatible => "incompatible",
+            Self::Portability => "portability",
+            Self::GitPath => "git_path",
+            Self::HighRisk => "high_risk",
+            Self::CaseCollision => "case_collision",
+            Self::Unrepresentable => "unrepresentable",
+            Self::Oversized => "oversized",
+            Self::LengthMismatch => "length_mismatch",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// One path a note category caught, with the structured detail that made
+/// it noteworthy.
+///
+/// `path` is always the raw repository path, never escaped and never
+/// annotated: a report serializes it as data, and JSON escaping is
+/// serde_json's job. `detail` is the per-path reason — an invalid-UTF-8
+/// message, the entry kind git cannot represent, the disposition of an
+/// incompatible name — or, for a case collision, the path it collides
+/// with. The text note formats both for the terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteEntry {
+    pub path: String,
+    pub detail: Option<String>,
+}
+
+/// One collapsed note category: the paths it caught and the legend the
+/// text note prints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteCategory {
+    pub kind: NoteKind,
+    /// The text after the count, e.g. `corrupted names are excluded`.
+    pub legend: String,
+    /// Per-class context folded into the note, such as the first read
+    /// error; only the first one is kept.
+    pub extra: Option<String>,
+    /// Up to [`NOTE_REPORT_CAP`] entries recorded under this category, in
+    /// first-seen order. [`Self::total`] holds the true count.
+    pub entries: Vec<NoteEntry>,
+    /// How many paths this category caught, including any beyond the
+    /// stored ones.
+    pub total: usize,
+}
+
+/// The structured side of a run's notes, for the snapshot report. The
+/// human-readable notes are rendered separately and stay bounded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoteSummary {
+    pub categories: Vec<NoteCategory>,
+    pub ignored: usize,
+    /// Mapping roots that no longer resolved to the mapped kind.
+    pub replaced_roots: Vec<String>,
+    /// Mapping roots whose directory could not be listed.
+    pub unreadable_roots: Vec<String>,
+    /// Submodule pointers whose checkout the image no longer holds.
+    pub deleted_submodules: Vec<String>,
+}
+
+/// Per-path notes collapsed into list-level counts, so a hostile or huge
+/// tree cannot flood the output; the tree itself is unaffected. The
+/// structured summary keeps up to [`NOTE_REPORT_CAP`] paths per class —
+/// enough for a report and a wrapper, never enough for a crafted image to
+/// grow the run's memory without bound — while the class count stays
+/// exact.
 #[derive(Default)]
 pub struct NoteCounters {
     ignored: usize,
     /// One collapsed note per class, in first-seen order.
     classes: Vec<PathNote>,
+    replaced_roots: Vec<String>,
+    unreadable_roots: Vec<String>,
+    deleted_submodules: Vec<String>,
 }
 
-/// One class of per-path notes: how many paths it holds, and at most
-/// [`NOTE_CAP`] of them kept for display.
+/// One class of per-path notes: up to [`NOTE_REPORT_CAP`] entries kept for
+/// the report and the text note, and the true count.
 #[derive(Default)]
 struct PathNote {
+    kind: NoteKind,
     /// The text after the count, e.g. `corrupted names are excluded`.
     legend: String,
     /// Per-class context folded into the note, such as the first read
     /// error; only the first one is kept.
     extra: Option<String>,
-    /// The first [`NOTE_CAP`] paths; the rest live only in `total`.
-    shown: Vec<String>,
+    entries: Vec<NoteEntry>,
     total: usize,
 }
 
 impl PathNote {
-    fn add(&mut self, path: String) {
+    fn add(&mut self, path: String, detail: Option<String>) {
         self.total += 1;
-        if self.shown.len() < NOTE_CAP {
-            self.shown.push(path);
+        if self.entries.len() < NOTE_REPORT_CAP {
+            self.entries.push(NoteEntry { path, detail });
+        }
+    }
+
+    /// The display form of one entry: the escaped path, with the detail as
+    /// the note has always printed it.
+    fn display(&self, entry: &NoteEntry) -> String {
+        match (&self.kind, &entry.detail) {
+            // A collision names both halves so it can be resolved.
+            (NoteKind::CaseCollision, Some(other)) => format!(
+                "{} and {}",
+                names::escape_display(other),
+                names::escape_display(&entry.path)
+            ),
+            (_, Some(detail)) => {
+                format!("{} ({detail})", names::escape_display(&entry.path))
+            }
+            (_, None) => names::escape_display(&entry.path),
         }
     }
 
@@ -207,8 +328,16 @@ impl PathNote {
             text.push_str(&format!(" ({extra})"));
         }
         text.push_str(": ");
-        text.push_str(&self.shown.join(", "));
-        if self.total > self.shown.len() {
+        text.push_str(
+            &self
+                .entries
+                .iter()
+                .take(NOTE_CAP)
+                .map(|entry| self.display(entry))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        if self.total > NOTE_CAP {
             text.push_str(", ...");
         }
         text
@@ -216,26 +345,34 @@ impl PathNote {
 }
 
 impl NoteCounters {
-    /// Records one path under `legend`, creating the class on first use.
-    fn note(&mut self, legend: &str, path: String) {
-        self.class_for(legend).add(path);
+    /// Records one raw path under `legend`, creating the class on first
+    /// use.
+    fn note(&mut self, kind: NoteKind, legend: &str, path: String) {
+        self.class_for(kind, legend).add(path, None);
     }
 
-    /// Records one path under `legend`, keeping `extra` (the first one
+    /// Records one raw path with the structured detail that made it
+    /// noteworthy, such as the reason a name was excluded.
+    fn note_detailed(&mut self, kind: NoteKind, legend: &str, path: String, detail: String) {
+        self.class_for(kind, legend).add(path, Some(detail));
+    }
+
+    /// Records one raw path under `legend`, keeping `extra` (the first one
     /// only) as per-class context such as the first error message.
-    fn note_with_extra(&mut self, legend: &str, extra: String, path: String) {
-        let class = self.class_for(legend);
+    fn note_with_extra(&mut self, kind: NoteKind, legend: &str, extra: String, path: String) {
+        let class = self.class_for(kind, legend);
         if class.extra.is_none() {
             class.extra = Some(extra);
         }
-        class.add(path);
+        class.add(path, None);
     }
 
-    fn class_for(&mut self, legend: &str) -> &mut PathNote {
+    fn class_for(&mut self, kind: NoteKind, legend: &str) -> &mut PathNote {
         let index = match self.classes.iter().position(|class| class.legend == legend) {
             Some(index) => index,
             None => {
                 self.classes.push(PathNote {
+                    kind,
                     legend: legend.to_owned(),
                     ..PathNote::default()
                 });
@@ -253,12 +390,42 @@ impl NoteCounters {
         notes.extend(self.classes.iter().map(PathNote::render));
         self.classes.clear();
     }
+
+    /// The structured categories, with up to [`NOTE_REPORT_CAP`] entries
+    /// each (raw path plus detail) and the true count.
+    fn summary(&self) -> NoteSummary {
+        NoteSummary {
+            categories: self
+                .classes
+                .iter()
+                .map(|class| NoteCategory {
+                    kind: class.kind,
+                    legend: class.legend.clone(),
+                    extra: class.extra.clone(),
+                    entries: class.entries.clone(),
+                    total: class.total,
+                })
+                .collect(),
+            ignored: self.ignored,
+            replaced_roots: self.replaced_roots.clone(),
+            unreadable_roots: self.unreadable_roots.clone(),
+            deleted_submodules: self.deleted_submodules.clone(),
+        }
+    }
 }
 
 /// How many per-path names one collapsed note keeps before the rest is
 /// dropped from the text; the count still covers every path, and the tree
 /// is unaffected.
 const NOTE_CAP: usize = 20;
+
+/// How many paths one category stores for the JSON report. The text note
+/// shows [`NOTE_CAP`]; the report keeps far more for a wrapper, but a
+/// crafted image with hundreds of thousands of unreadable names must not
+/// make the run's memory grow with them. [`NoteCategory::total`] is always
+/// the true count, so a capped list is visible and never mistaken for the
+/// whole.
+const NOTE_REPORT_CAP: usize = 10_000;
 
 /// Comma-separates paths for a note, capped at [`NOTE_CAP`] with an ellipsis
 /// so a hostile tree cannot flood the report.
@@ -655,9 +822,10 @@ pub(crate) fn plan_repo_commit(
             if !is_accepted {
                 rejected.insert(entry.raw_path.clone());
                 counters.note(
+                    NoteKind::Incompatible,
                     "paths cannot be re-created by git on this host; they and their tracked \
                      descendants are deleted from the baseline",
-                    names::escape_display(&entry.path),
+                    entry.path.clone(),
                 );
             }
             is_accepted
@@ -701,6 +869,7 @@ pub(crate) fn plan_repo_commit(
                 })
         });
         if covered && !present {
+            counters.deleted_submodules.push(path.to_owned());
             notes.push(format!(
                 "submodule {} deleted in the image (pointer preserved)",
                 names::escape_display(path)
@@ -792,7 +961,7 @@ pub(crate) fn write_planned_commit(
         for entry in &plan.included {
             let path = &entry.repo_path;
             if is_high_risk(path) && !parent_tree.entries.contains_key(path) {
-                counters.note("high-risk paths added", names::escape_display(path));
+                counters.note(NoteKind::HighRisk, "high-risk paths added", path.clone());
             }
             if case_folding() {
                 // Lower-casing is closer to the host tables than
@@ -801,13 +970,11 @@ pub(crate) fn write_planned_commit(
                 if let Some(other) = case_seen.insert(path.to_lowercase(), path.clone())
                     && other != *path
                 {
-                    counters.note(
+                    counters.note_detailed(
+                        NoteKind::CaseCollision,
                         "case collisions cannot be checked out together",
-                        format!(
-                            "{} and {}",
-                            names::escape_display(&other),
-                            names::escape_display(path)
-                        ),
+                        path.clone(),
+                        other,
                     );
                 }
             }
@@ -845,8 +1012,9 @@ pub(crate) fn write_planned_commit(
                                 Ok((sha, mismatch)) => {
                                     if mismatch {
                                         counters.note(
+                                            NoteKind::LengthMismatch,
                                             "files changed size while being read from the image",
-                                            names::escape_display(path),
+                                            path.clone(),
                                         );
                                     }
                                     sha
@@ -1051,14 +1219,19 @@ pub(crate) fn write_planned_commit(
     // A high-risk file that was already in the parent and changed needs a
     // note too, not only a newly added one. Additions were recorded per
     // entry above; the diff catches modifications. Advisory only: a diff
-    // failure (a broken external diff, an unreadable object) must not cost
-    // the run the ref it just wrote.
+    // failure (a corrupt or unreachable object) must not cost the run the
+    // ref it just wrote. `diff-tree` ignores the user's diff
+    // configuration, so a hostile `diff.external` cannot fail it either.
     if let Some(parent) = parent {
         match repo.changed_paths(parent, &commit) {
             Ok(changed) => {
                 for changed in changed {
                     if is_high_risk(&changed) && parent_tree.entries.contains_key(&changed) {
-                        counters.note("high-risk paths changed", names::escape_display(&changed));
+                        counters.note(
+                            NoteKind::HighRisk,
+                            "high-risk paths changed",
+                            changed.clone(),
+                        );
                     }
                 }
             }
@@ -1068,10 +1241,12 @@ pub(crate) fn write_planned_commit(
             )),
         }
     }
+    let summary = counters.summary();
     counters.flush(notes);
     Ok(CommitArtifact {
         commit,
         scans,
+        notes: summary,
         scan,
         stream: stream_started.elapsed(),
     })
@@ -1094,6 +1269,7 @@ pub fn plan_mapping(
     notes: &mut Vec<String>,
 ) -> Result<PlannedMapping> {
     if let Some(reason) = &scan.replaced {
+        counters.replaced_roots.push(mapping.image.clone());
         notes.push(format!(
             "mapping root {} replaced: {reason} (mapping skipped)",
             mapping.image
@@ -1108,6 +1284,7 @@ pub fn plan_mapping(
     // saw nothing, and a `D` would delete the parent tree's content
     // without any evidence the image actually lost it.
     if let Some(reason) = &scan.root_unreadable {
+        counters.unreadable_roots.push(mapping.image.clone());
         notes.push(format!(
             "mapping root {} is unreadable: {reason} (mapping skipped)",
             mapping.image
@@ -1248,26 +1425,30 @@ pub fn plan_entry(
     planned: &mut PlannedMapping,
 ) -> EntryPlan {
     // Names first: some classes cannot become git paths at all, so no
-    // parent entry can exist for them either. Every printed path goes
-    // through escape_display: these are exactly the classes that exist
-    // to catch hostile names, and a control byte must not become a
-    // terminal escape sequence.
+    // parent entry can exist for them either. The raw path is recorded and
+    // the text note escapes it when it renders: these are exactly the
+    // classes that exist to catch hostile names, and a control byte must
+    // not become a terminal escape sequence.
     match entry.verdict.class {
         NameClass::Corrupted => {
-            counters.note(
+            counters.note_detailed(
+                NoteKind::Corrupted,
                 "corrupted names are excluded",
-                format!(
-                    "{} ({})",
-                    names::escape_display(repo_path),
-                    entry.verdict.reason.as_deref().unwrap_or("invalid")
-                ),
+                repo_path.to_owned(),
+                entry
+                    .verdict
+                    .reason
+                    .as_deref()
+                    .unwrap_or("invalid")
+                    .to_owned(),
             );
             return EntryPlan::Skip;
         }
         NameClass::NeverInTree => {
             counters.note(
+                NoteKind::GitPath,
                 "paths never enter the tree (.git aliases)",
-                names::escape_display(repo_path),
+                repo_path.to_owned(),
             );
             return EntryPlan::Skip;
         }
@@ -1286,19 +1467,21 @@ pub fn plan_entry(
                     "excluded",
                 )
             };
-            counters.note(
+            counters.note_detailed(
+                NoteKind::Incompatible,
                 legend,
+                repo_path.to_owned(),
                 format!(
-                    "{} ({}; {disposition})",
-                    names::escape_display(repo_path),
+                    "{}; {disposition}",
                     entry.verdict.reason.as_deref().unwrap_or("incompatible")
                 ),
             );
             return EntryPlan::Skip;
         }
         NameClass::PortabilityWarning => counters.note(
+            NoteKind::Portability,
             "names are not portable to Windows",
-            names::escape_display(repo_path),
+            repo_path.to_owned(),
         ),
         NameClass::Keep => {}
     }
@@ -1310,9 +1493,10 @@ pub fn plan_entry(
     });
     if let Some(reason) = corrupted {
         counters.note_with_extra(
+            NoteKind::Corrupted,
             "paths are unreadable; the baseline keeps HEAD's version where present",
             reason.to_owned(),
-            names::escape_display(repo_path),
+            repo_path.to_owned(),
         );
         planned.carry_forward.push(repo_path.to_owned());
         return EntryPlan::Skip;
@@ -1346,8 +1530,9 @@ pub fn plan_entry(
             if entry.contains_git {
                 if !gitlinks.iter().any(|(gitlink, _)| gitlink == repo_path) {
                     counters.note(
+                        NoteKind::GitPath,
                         "nested repositories are skipped",
-                        names::escape_display(repo_path),
+                        repo_path.to_owned(),
                     );
                     planned.carry_forward.push(repo_path.to_owned());
                 }
@@ -1371,9 +1556,11 @@ pub fn plan_entry(
             EntryPlan::Leaf
         }
         kind => {
-            counters.note(
+            counters.note_detailed(
+                NoteKind::Unrepresentable,
                 "paths have a kind git cannot represent and are excluded",
-                format!("{} ({})", names::escape_display(repo_path), kind_name(kind)),
+                repo_path.to_owned(),
+                kind_name(kind).to_owned(),
             );
             EntryPlan::Skip
         }
@@ -1461,9 +1648,10 @@ fn note_file_read(
     late_carry: &mut Vec<String>,
 ) {
     counters.note_with_extra(
+        NoteKind::Corrupted,
         "paths are unreadable; the baseline keeps HEAD's version where present",
         error.to_string(),
-        names::escape_display(path),
+        path.to_owned(),
     );
     late_carry.push(path.to_owned());
 }
@@ -1477,11 +1665,12 @@ fn note_oversized(
     late_carry: &mut Vec<String>,
 ) {
     counters.note(
+        NoteKind::Oversized,
         &format!(
             "paths are over the {max_blob_bytes}-byte blob limit; the baseline keeps HEAD's \
              version where present"
         ),
-        names::escape_display(path),
+        path.to_owned(),
     );
     late_carry.push(path.to_owned());
 }
@@ -1602,8 +1791,9 @@ pub fn stream_file(
             finish?;
             if mismatch {
                 counters.note(
+                    NoteKind::LengthMismatch,
                     "files changed size while being read from the image",
-                    names::escape_display(&entry.repo_path),
+                    entry.repo_path.clone(),
                 );
             }
             Ok(mark)
@@ -1630,8 +1820,9 @@ pub fn stream_file(
             // a mismatch note for it would describe nothing.
             if read_mismatch {
                 counters.note(
+                    NoteKind::LengthMismatch,
                     "files changed size while being read from the image",
-                    names::escape_display(&entry.repo_path),
+                    entry.repo_path.clone(),
                 );
             }
             let mark = fast_import.begin_blob()?;
@@ -1650,8 +1841,9 @@ pub fn stream_file(
                 finish?;
                 if mismatch {
                     counters.note(
+                        NoteKind::LengthMismatch,
                         "files did not normalize to the length the image reported",
-                        names::escape_display(&entry.repo_path),
+                        entry.repo_path.clone(),
                     );
                 }
             } else {
@@ -1664,8 +1856,9 @@ pub fn stream_file(
                 finish?;
                 if mismatch {
                     counters.note(
+                        NoteKind::LengthMismatch,
                         "files did not normalize to the length the image reported",
-                        names::escape_display(&entry.repo_path),
+                        entry.repo_path.clone(),
                     );
                 }
             }
@@ -2859,7 +3052,7 @@ mod tests {
     fn collapsed_notes_keep_only_the_cap() {
         let mut counters = NoteCounters::default();
         for index in 0..NOTE_CAP + 5 {
-            counters.note("names are odd", format!("p{index}"));
+            counters.note(NoteKind::Other, "names are odd", format!("p{index}"));
         }
         let mut notes = Vec::new();
         counters.flush(&mut notes);
@@ -2876,12 +3069,36 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_advisory_diff_does_not_cost_the_base_ref() {
+    fn the_report_summary_caps_stored_paths_but_keeps_the_count() {
+        let mut counters = NoteCounters::default();
+        for index in 0..NOTE_REPORT_CAP + 5 {
+            counters.note(NoteKind::Corrupted, "bad", format!("p{index}"));
+        }
+        let summary = counters.summary();
+        let category = &summary.categories[0];
+        assert_eq!(category.total, NOTE_REPORT_CAP + 5);
+        assert_eq!(
+            category.entries.len(),
+            NOTE_REPORT_CAP,
+            "a crafted image cannot make the report's memory grow with its names"
+        );
+        // The text note still counts every path and shows only NOTE_CAP.
+        let mut notes = Vec::new();
+        counters.flush(&mut notes);
+        assert!(
+            notes[0].starts_with(&format!("{} bad: p0,", NOTE_REPORT_CAP + 5)),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_broken_user_diff_config_does_not_reach_the_advisory_diff() {
         let Some((directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
             return;
         };
-        // Any `git diff` in this repository now fails, while every command
-        // the base actually needs still works.
+        // `diff.algorithm` (like `diff.external` and `diff.renames`) is a
+        // porcelain-diff setting. The advisory diff is plumbing, so this
+        // must neither fail the base nor add a "could not be listed" note.
         let configured = std::process::Command::new("git")
             .arg("-C")
             .arg(&repo.root)
@@ -2898,7 +3115,7 @@ mod tests {
             .expect("the advisory diff must not fail the base");
         assert!(repo.rev_parse("refs/ext4kit/out/base").is_ok());
         assert!(
-            outcome
+            !outcome
                 .notes
                 .iter()
                 .any(|note| note.contains("could not be listed")),
