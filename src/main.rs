@@ -15,6 +15,7 @@ use ext4kit::{
         names,
         sidecar::Sidecar,
         snapshot::{self, PlannedChanges, RepoChanges, RepoOutcome, RepoReport, SnapshotOptions},
+        unix_now,
     },
     vfs::edit::{EntryAttributes, PathTest},
 };
@@ -24,7 +25,6 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Parser)]
@@ -93,13 +93,16 @@ enum Command {
         include_ignored: bool,
 
         /// Re-create over an old tracked image that is mounted or was not
-        /// cleanly unmounted. Only for a VM that crashed, was killed, or
-        /// will never resume.
+        /// cleanly unmounted. The final snapshot then publishes without a
+        /// freeze guarantee, so pass this only for a VM that crashed, was
+        /// killed, or will never resume.
         #[arg(long)]
         replace_mounted: bool,
 
         /// Discard agent changes in the old tracked image that were never
-        /// snapshotted, instead of refusing to re-create over it.
+        /// snapshotted, instead of refusing to re-create over it when the
+        /// final snapshot cannot publish. A snapshot that can publish is
+        /// still taken.
         #[arg(long)]
         discard_unsnapshotted: bool,
 
@@ -129,7 +132,11 @@ enum Command {
         ignore_uuid: bool,
 
         /// Largest file included in a snapshot, in MiB.
-        #[arg(long, value_name = "MIB", default_value_t = 100)]
+        #[arg(
+            long,
+            value_name = "MIB",
+            default_value_t = snapshot::DEFAULT_MAX_BLOB_BYTES / (1024 * 1024)
+        )]
         max_blob_size: u64,
 
         /// Total bytes one snapshot may stream, in MiB (default: the image
@@ -403,9 +410,10 @@ fn run_create(
     // registry failure must leave the old image tracked, refs and sidecar
     // untouched — but before the host scan: the scan snapshots the tree
     // the import later reads from, and retiring between them would delete
-    // refs the import still expects. Everything after this point until
-    // `new_file` is local.
-    retire_old_tracking(&output, old_tracking.as_ref())?;
+    // refs the import still expects. Retirement takes the old image's
+    // final snapshot, then moves its refs to previous/. Everything after
+    // this point until `new_file` is local.
+    retire_old_tracking(&output, old_tracking.as_ref(), &tracking_flags)?;
     let (image_size_mb, host_trees) = match size {
         Some(size) => {
             if let Some(estimate) = base_size.filter(|&estimate| estimate > size) {
@@ -514,10 +522,7 @@ fn run_snapshot(
         max_total_bytes: max_total_size_mib
             .map(|mib| mib.saturating_mul(MIB))
             .unwrap_or(image_bytes),
-        unix_time: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0),
+        unix_time: unix_now(),
         allow_unstable,
         ignore_uuid,
         // Only a re-create of a crashed VM takes a final snapshot of a

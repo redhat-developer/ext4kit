@@ -55,18 +55,26 @@ their raw bytes instead of being deleted, and names the walk classifies as
 host-incompatible are reported, never auto-renamed. A single file larger than
 100 MiB is left out of the baseline — HEAD's version is kept where present —
 and reported as a note, and the run as a whole is bounded by the image size.
-The `ext4kit snapshot` command that turns image state into commits on
-`refs/ext4kit/<label>/head` follows in the next release.
+The `ext4kit snapshot` command turns image state into commits on
+`refs/ext4kit/<label>/head`.
 
-Re-creating over a tracked image keeps the previous baseline refs under
-`refs/ext4kit/<label>/previous/<timestamp>/` and refuses to discard
-unsnapshotted work (or a still-mounted image) without the explicit
-`--discard-unsnapshotted` / `--replace-mounted` overrides — with or without
-`--track`, since those gates protect the old image, not the new one. A
-sidecar whose recorded image UUID does not match the image is foreign: it is
-reported and removed, its refs are never moved, and a label it happens to
-use still collides. Tracking is off by default: a plain `create` writes only
-the image.
+Re-creating over a tracked image takes a final snapshot of it first, so
+the unsnapshotted work in the tracked paths is appended to the chain
+rather than refused, and the previous refs then move under
+`refs/ext4kit/<label>/previous/<timestamp>/`. Only the paths recorded in
+the sidecar are snapshotted; changes elsewhere in the image are destroyed
+with it. When that snapshot cannot publish — the image is still mounted,
+the journal is not empty, a path changed while it was read, or a
+repository is unavailable — the re-create refuses unless
+`--discard-unsnapshotted` discards the work. `--replace-mounted` covers a
+crash that left the journal empty; a crash whose transactions were not
+replayed still needs a boot or `--discard-unsnapshotted`. Neither flag
+skips a final snapshot that can publish: they only override a refusal.
+Both hold with or without `--track`, since those gates protect the old
+image, not the new one. A sidecar whose recorded image UUID does not match
+the image is foreign: it is reported and removed, its refs are never
+moved, and a label it happens to use still collides. Tracking is off by
+default: a plain `create` writes only the image.
 
 ## Metadata API
 

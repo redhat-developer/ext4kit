@@ -42,6 +42,36 @@ pub use publish::{
     PlannedChanges, RepoChanges, RepoOutcome, RepoPhases, RepoReport, snapshot_repo,
 };
 
+/// The largest file one snapshot includes by default. The `snapshot` verb
+/// and the final snapshot `create` takes before re-creating share it, so
+/// the two defaults cannot drift apart.
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 100 * 1024 * 1024;
+
+/// The durable record of a `--replace-mounted` publish. A crash with an
+/// empty journal is publishable on the user's assertion that the VM is
+/// dead, but that is not proof the read was torn-free, so the history
+/// says so instead of looking like a frozen snapshot.
+const CRASH_RECOVERY_NOTE: &str = "the image was not cleanly unmounted; published \
+     with --replace-mounted on the assertion that the VM is dead, without a \
+     freeze guarantee";
+
+/// The flag advice a run-level refusal appends. `create` shares the driver
+/// but not these flags, so it strips the advice through
+/// [`create_refusal_reason`]; keeping the text here means rewording the
+/// bail cannot silently leak a flag create does not accept.
+const ALLOW_UNSTABLE_ADVICE: &str = "; pass --allow-unstable to publish anyway";
+const IGNORE_UUID_ADVICE: &str = "; pass --ignore-uuid to snapshot it anyway";
+
+/// A refusal's text for a caller that is not the `snapshot` verb, with the
+/// advice for flags only that verb accepts removed. `create` takes the
+/// same driver without `--allow-unstable` or `--ignore-uuid`, so naming
+/// them would send its user to a parse error.
+pub fn create_refusal_reason(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+        .replace(ALLOW_UNSTABLE_ADVICE, "")
+        .replace(IGNORE_UUID_ADVICE, "")
+}
+
 /// The run-level switches of a snapshot.
 ///
 /// The label, `include_ignored` and the mappings come from the sidecar, so
@@ -118,6 +148,11 @@ pub struct SnapshotOutcome {
     pub gates: Vec<Gate>,
     /// Set when the run published despite a UUID mismatch.
     pub uuid_mismatch: Option<UuidMismatch>,
+    /// Set when a `--replace-mounted` run published a crash image without
+    /// a freeze: `needs_recovery` set with an empty journal. The same fact
+    /// is in the notes and every commit message; this field lets a caller
+    /// react (the `snapshot` verb never sets it) without matching text.
+    pub crash_recovered: bool,
     /// Wall-clock time of the whole run.
     pub elapsed: Duration,
 }
@@ -191,8 +226,7 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
         && !options.ignore_uuid
     {
         bail!(
-            "the image UUID {} does not match the tracking sidecar's {}; \
-             pass --ignore-uuid to snapshot it anyway",
+            "the image UUID {} does not match the tracking sidecar's {}{IGNORE_UUID_ADVICE}",
             mismatch.found,
             mismatch.expected
         );
@@ -206,13 +240,20 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
             mismatch.found, mismatch.expected
         ));
     }
+    // `crash_recovery_ok` suppresses FreezeLost by design, but that must
+    // not erase the fact from the history: there is no gate to record, so
+    // the run and every commit carry a note instead.
+    let crash_recovered = options.crash_recovery_ok && state.mounted && state.journal_empty;
+    if crash_recovered {
+        notes.push(CRASH_RECOVERY_NOTE.to_owned());
+    }
 
     // The freeze gate runs before any walk: a mounted or journal-dirty
     // image is not read at all unless the user asks to publish anyway.
     let gates = state_gates(&state, options.crash_recovery_ok);
     if !gates.is_empty() && !options.allow_unstable {
         bail!(
-            "refusing to snapshot {}: {}; pass --allow-unstable to publish anyway",
+            "refusing to snapshot {}: {}{ALLOW_UNSTABLE_ADVICE}",
             image.display(),
             gate_text(&gates)
         );
@@ -220,8 +261,9 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
 
     let message_note = {
         // Every commit of the run carries the notes that apply to all of
-        // them: the UUID override and the up-front gates an
-        // --allow-unstable run publishes despite. Per-repository gates
+        // them: the UUID override, the up-front gates an --allow-unstable
+        // run publishes despite, and a --replace-mounted publish, which
+        // records that no freeze proved the read. Per-repository gates
         // fire after fast-import has finished the commit, so they can
         // only be reported, never committed.
         let mut message_notes = Vec::new();
@@ -234,6 +276,9 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
         }
         for gate in &gates {
             message_notes.push(format!("published despite a failed gate: {gate}"));
+        }
+        if crash_recovered {
+            message_notes.push(CRASH_RECOVERY_NOTE.to_owned());
         }
         (!message_notes.is_empty()).then(|| message_notes.join("\n"))
     };
@@ -306,6 +351,7 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
         notes,
         gates,
         uuid_mismatch,
+        crash_recovered,
         elapsed: started.elapsed(),
     })
 }
@@ -801,6 +847,71 @@ mod tests {
                 && message.contains("freeze was lost"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn replace_mounted_records_the_missing_freeze() {
+        let directory = tempfile::tempdir().unwrap();
+        let Some(repo) = init_repo(&directory.path().join("repo")) else {
+            return;
+        };
+        let image = image_with(directory.path(), &[("src/a.txt", b"a\n")]);
+        let root = normalize_host_path(&repo.root);
+        track(&image, &[mapping(&root, "/src")], "out");
+        change_file(&image, "/src", "a.txt", b"a2\n");
+        // The crash marker: needs_recovery set with the journal empty.
+        let mut bytes = fs::read(&image).unwrap();
+        let offset = 1024 + 0x60; // s_feature_incompat
+        let incompat = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        bytes[offset..offset + 4]
+            .copy_from_slice(&(incompat | EXT4_FEATURE_INCOMPAT_RECOVER).to_le_bytes());
+        fs::write(&image, bytes).unwrap();
+
+        let mut options = options();
+        options.crash_recovery_ok = true;
+        let outcome = snapshot(&image, &options).expect("a crash with an empty journal publishes");
+        assert!(
+            outcome.gates.is_empty(),
+            "no gate fires; the user asserted the crash"
+        );
+        assert!(
+            outcome.crash_recovered,
+            "the outcome records the missing freeze"
+        );
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .any(|note| note.contains("not cleanly unmounted")),
+            "{:?}",
+            outcome.notes
+        );
+
+        // The assertion is part of the history, not only the transient
+        // report: a wrapper or a reviewer can tell it from a frozen run.
+        let sha = published(&outcome.repos[0]);
+        let message = commit_message(&repo, &sha);
+        assert!(message.contains("--replace-mounted"), "{message}");
+        assert!(message.contains("freeze guarantee"), "{message}");
+    }
+
+    #[test]
+    fn create_refusals_drop_flags_the_verb_does_not_take() {
+        let gate = anyhow::anyhow!(
+            "refusing to snapshot out.img: the journal is not empty{}",
+            ALLOW_UNSTABLE_ADVICE
+        );
+        let reason = create_refusal_reason(&gate);
+        assert!(reason.contains("journal is not empty"), "{reason}");
+        assert!(!reason.contains("--allow-unstable"), "{reason}");
+
+        let uuid = anyhow::anyhow!(
+            "the image UUID a does not match the tracking sidecar's b{}",
+            IGNORE_UUID_ADVICE
+        );
+        let reason = create_refusal_reason(&uuid);
+        assert!(reason.contains("does not match"), "{reason}");
+        assert!(!reason.contains("--ignore-uuid"), "{reason}");
     }
 
     #[test]

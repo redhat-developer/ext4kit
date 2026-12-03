@@ -1,8 +1,8 @@
 //! End-to-end tests for folder tracking: the create-time sidecar, checks and
 //! base refs, and the `snapshot` verb that appends the image's state to the
-//! label's chain. Re-create semantics are still tested through their step-3
-//! shape: unsnapshotted work can only be discarded, never silently (taking a
-//! final snapshot on re-create lands in a later change).
+//! label's chain. Re-creating a tracked image takes a final snapshot first,
+//! moves the old refs to `previous/` and only then truncates the image;
+//! `--discard-unsnapshotted` overrides a snapshot that cannot publish.
 //!
 //! The tests follow the e2fsprogs skip pattern: skipped with a note when
 //! git is absent, failing instead under `EXT4KIT_REQUIRE_GIT=1` in CI.
@@ -10,10 +10,12 @@
 mod common;
 
 use common::{Image, arg, ext4kit};
+use ext4kit::ext4::format::{BLOCK_SIZE, EXT4_EXTENTS_FL};
+use ext4kit::ext4::reader::ImageReader;
 use serde_json::Value;
 use std::{
     fs,
-    io::Write,
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::OnceLock,
@@ -284,6 +286,46 @@ fn file_hash(path: &Path) -> u64 {
     hasher.finish()
 }
 
+/// Sets `INCOMPAT_RECOVER` in the primary superblock: the state a journaled
+/// image carries while a VM runs, and the crash marker a killed VM leaves
+/// behind.
+fn mark_mounted(image: &Path) {
+    let mut bytes = fs::read(image).unwrap();
+    let offset = 1024 + 0x60; // s_feature_incompat
+    let incompat = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) | 0x4;
+    bytes[offset..offset + 4].copy_from_slice(&incompat.to_le_bytes());
+    fs::write(image, bytes).unwrap();
+}
+
+/// Points the jbd2 journal's `s_start` at block 1, making the log
+/// non-empty: an unreplayed transaction, which only the kernel can replay.
+fn mark_journal_nonempty(image: &Path) {
+    let (reader, _) = ImageReader::open(image).expect("the image opens");
+    let inum = reader.superblock()._s_journal_inum;
+    let inode = reader.read_inode_fresh(inum).expect("the journal inode");
+    assert_ne!(
+        inode.i_flags & EXT4_EXTENTS_FL,
+        0,
+        "the journal uses extents"
+    );
+    // The default journal is one contiguous run, so its extent tree is the
+    // header plus the extent inline in i_block.
+    let depth = u16::from_le_bytes(inode.i_block[6..8].try_into().unwrap());
+    assert_eq!(depth, 0, "the journal fits one extent");
+    let logical = u32::from_le_bytes(inode.i_block[12..16].try_into().unwrap());
+    assert_eq!(logical, 0);
+    let start_hi = u16::from_le_bytes(inode.i_block[18..20].try_into().unwrap());
+    let start_lo = u32::from_le_bytes(inode.i_block[20..24].try_into().unwrap());
+    let block = u64::from(start_lo) | (u64::from(start_hi) << 32);
+    drop(reader);
+
+    let mut file = fs::OpenOptions::new().write(true).open(image).unwrap();
+    file.seek(SeekFrom::Start(block * BLOCK_SIZE as u64 + 0x1C))
+        .unwrap();
+    // jbd2 fields are big-endian; 0x1C is s_start.
+    file.write_all(&1u32.to_be_bytes()).unwrap();
+}
+
 #[test]
 fn create_records_mappings_and_writes_a_matching_base() {
     if !git_ready() {
@@ -460,7 +502,7 @@ fn label_collisions_fail_before_anything_is_written() {
 }
 
 #[test]
-fn re_creating_requires_discarding_unsnapshotted_work() {
+fn re_creating_publishes_a_final_snapshot() {
     if !git_ready() {
         return;
     }
@@ -468,41 +510,42 @@ fn re_creating_requires_discarding_unsnapshotted_work() {
     let image = fixture.image("out.img");
     create_ok(&fixture.repo, &[], &image);
     let old_base = base_sha(&fixture.repo, "out");
-    let image_hash = file_hash(&image);
 
-    // Without the override, re-creating refuses and changes nothing.
+    // The agent's work inside the VM: the image changed after the base and
+    // was never snapshotted.
+    let host = fixture.directory.path().join("changed.txt");
+    fs::write(&host, "changed\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/a.txt"]);
+
+    // A standalone snapshot leaves a report beside the image; the
+    // re-create must not leave it describing the destroyed image.
+    snapshot_ok(&image, &[]);
+    assert!(report_path(&image).exists());
+
+    // Re-creating takes the final snapshot before moving the refs away, so
+    // no override is needed.
     let output = create_tracked(&fixture.repo, &[], &image);
-    assert!(!output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--discard-unsnapshotted"));
-    assert_eq!(file_hash(&image), image_hash);
-    assert_eq!(base_sha(&fixture.repo, "out"), old_base);
-    assert!(sidecar_exists(&image));
-
-    // With it, the old refs move to previous/ and the new base is fresh.
-    let output = create_tracked(&fixture.repo, &["--discard-unsnapshotted"], &image);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("final snapshot:"), "{stdout}");
     assert!(
         stdout.contains("previous snapshots of out kept at"),
         "{stdout}"
     );
     assert_ne!(base_sha(&fixture.repo, "out"), old_base);
-    // The old base is still resolvable under previous/<ts>/.
-    let previous = git_stdout(
-        &fixture.repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/ext4kit/out/previous",
-        ],
+    assert!(
+        !report_path(&image).exists(),
+        "the stale snapshot report is removed with the image"
     );
-    assert_eq!(previous.lines().count(), 1);
-    let previous_base = previous.lines().next().unwrap().to_owned();
-    assert!(previous_base.starts_with("refs/ext4kit/out/previous/"));
-    assert!(previous_base.ends_with("/base"));
+    // The unsnapshotted changes were not "discarded": they are in git now.
+    assert!(
+        !stdout.contains("being discarded")
+            && !String::from_utf8_lossy(&output.stderr).contains("being discarded"),
+        "{output:?}"
+    );
 
-    // A second re-create keeps both generations.
-    create_ok(&fixture.repo, &["--discard-unsnapshotted"], &image);
+    // The final commit survives under previous/ with the agent's bytes, and
+    // the chain links it to the base.
     let previous = git_stdout(
         &fixture.repo,
         &[
@@ -511,7 +554,48 @@ fn re_creating_requires_discarding_unsnapshotted_work() {
             "refs/ext4kit/out/previous",
         ],
     );
-    assert_eq!(previous.lines().count(), 2);
+    let previous_head = previous
+        .lines()
+        .find(|reference| reference.ends_with("/head"))
+        .unwrap_or_else(|| panic!("no previous head in {previous}"))
+        .to_owned();
+    let previous_base = previous_head.replace("/head", "/base");
+    assert!(previous.lines().any(|reference| reference == previous_base));
+    assert_eq!(
+        git_stdout(&fixture.repo, &["show", &format!("{previous_head}:a.txt")]),
+        "changed"
+    );
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", &format!("{previous_head}^")]),
+        git_stdout(&fixture.repo, &["rev-parse", &previous_base])
+    );
+
+    // A second re-create keeps both generations: the first one held a base
+    // and the final head; the unchanged second image adds only a base. The
+    // move bumps its timestamp when a run lands in the same second, so the
+    // two generations must be distinct even on a fast machine.
+    create_ok(&fixture.repo, &[], &image);
+    let previous = git_stdout(
+        &fixture.repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/ext4kit/out/previous",
+        ],
+    );
+    let mut generations: Vec<&str> = previous
+        .lines()
+        .filter_map(|reference| reference.strip_prefix("refs/ext4kit/out/previous/"))
+        .filter_map(|rest| rest.split('/').next())
+        .collect();
+    generations.sort_unstable();
+    generations.dedup();
+    assert_eq!(
+        generations.len(),
+        2,
+        "a same-second re-create moves to a fresh generation: {previous}"
+    );
+    assert_eq!(previous.lines().count(), 3, "{previous}");
 }
 
 #[test]
@@ -528,13 +612,7 @@ fn mounted_old_images_are_refused_until_replaced() {
     // primary superblock (1024 + 0x60), the state a journaled image
     // carries while the VM runs unfrozen. The refusal must leave the
     // image byte-identical from here on.
-    {
-        let mut bytes = fs::read(&image).unwrap();
-        let offset = 1024 + 0x60;
-        let incompat = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) | 0x4;
-        bytes[offset..offset + 4].copy_from_slice(&incompat.to_le_bytes());
-        fs::write(&image, bytes).unwrap();
-    }
+    mark_mounted(&image);
     let image_hash = file_hash(&image);
 
     // Discarding alone does not get past the mounted refusal.
@@ -548,12 +626,84 @@ fn mounted_old_images_are_refused_until_replaced() {
     assert_eq!(file_hash(&image), image_hash);
     assert_eq!(base_sha(&fixture.repo, "out"), old_base);
 
-    // Neither does --replace-mounted alone (it never implies discarding).
+    // --replace-mounted alone now proceeds: RECOVER with an empty journal
+    // is the crash marker of a VM the user asserts is dead, so the final
+    // snapshot publishes and the refs retire. The warning says the run
+    // publishes without a freeze guarantee.
+    let output = create_tracked(&fixture.repo, &["--replace-mounted"], &image);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--replace-mounted: the final snapshot"),
+        "{stderr}"
+    );
+    // The no-freeze publish is recorded, not only warned about.
+    assert!(stderr.contains("not cleanly unmounted"), "{stderr}");
+    assert_ne!(base_sha(&fixture.repo, "out"), old_base);
+    let previous = git_stdout(
+        &fixture.repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/ext4kit/out/previous",
+        ],
+    );
+    assert_eq!(previous.lines().count(), 1, "{previous}");
+
+    // The image just written is cleanly unmounted, so the same flag on the
+    // next re-create must not warn: a warning on every run would train the
+    // user to ignore the one that matters.
+    let output = create_tracked(&fixture.repo, &["--replace-mounted"], &image);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("--replace-mounted: the final snapshot"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_crashed_image_with_a_dirty_journal_is_refused_until_discarded() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    let old_base = base_sha(&fixture.repo, "out");
+
+    // A crash left a transaction only the kernel can replay.
+    mark_mounted(&image);
+    mark_journal_nonempty(&image);
+    let image_hash = file_hash(&image);
+
+    // --replace-mounted says the VM is dead, but cannot make the journal
+    // empty: the final snapshot refuses and nothing is retired.
     let output = create_tracked(&fixture.repo, &["--replace-mounted"], &image);
     assert!(!output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--discard-unsnapshotted"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--discard-unsnapshotted"), "{stderr}");
+    assert!(stderr.contains("journal is not empty"), "{stderr}");
+    // The gate's own remedy travels inside the wrapper's message.
+    assert!(stderr.contains("boot the image once"), "{stderr}");
+    // create has no --allow-unstable: advice that names it would send the
+    // user to a parse error.
+    assert!(!stderr.contains("--allow-unstable"), "{stderr}");
+    assert_eq!(file_hash(&image), image_hash);
+    assert_eq!(base_sha(&fixture.repo, "out"), old_base);
+    assert!(sidecar_exists(&image));
+    let moved = git_stdout(
+        &fixture.repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/ext4kit/out/previous",
+        ],
+    );
+    assert_eq!(moved, "", "nothing may move on a refusal");
 
-    // Both overrides together proceed.
+    // Both overrides together discard the unreplayable journal and
+    // re-create.
     let output = create_tracked(
         &fixture.repo,
         &["--replace-mounted", "--discard-unsnapshotted"],
@@ -561,6 +711,15 @@ fn mounted_old_images_are_refused_until_replaced() {
     );
     assert!(output.status.success(), "{output:?}");
     assert_ne!(base_sha(&fixture.repo, "out"), old_base);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("being discarded"), "{stderr}");
+    // The warning names the run-level refusal and never leaks a flag
+    // create does not accept.
+    assert!(
+        stderr.contains("could not take a final snapshot"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--allow-unstable"), "{stderr}");
 }
 
 #[test]
@@ -663,13 +822,7 @@ fn a_missing_git_still_gates_the_old_image() {
     // The kernel's mount state: INCOMPAT_RECOVER set in the primary
     // superblock. Without git on PATH the mounted refusal must still
     // fire, not be skipped on the way to truncating the image.
-    {
-        let mut bytes = fs::read(&image).unwrap();
-        let offset = 1024 + 0x60;
-        let incompat = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) | 0x4;
-        bytes[offset..offset + 4].copy_from_slice(&incompat.to_le_bytes());
-        fs::write(&image, bytes).unwrap();
-    }
+    mark_mounted(&image);
     let image_hash = file_hash(&image);
 
     let add = format!("{}:/opt", arg(&fixture.repo));
@@ -703,8 +856,36 @@ fn retiring_without_git_leaves_the_refs_in_place() {
     let image = fixture.image("out.img");
     create_ok(&fixture.repo, &[], &image);
     let old_base = base_sha(&fixture.repo, "out");
+    let image_hash = file_hash(&image);
 
     let add = format!("{}:/opt", arg(&fixture.repo));
+    // A clean image still cannot take its final snapshot without git, so
+    // the re-create refuses before truncating and changes nothing.
+    let refused: Vec<String> = vec![
+        "create".to_owned(),
+        "--track".to_owned(),
+        "--add".to_owned(),
+        add.clone(),
+        arg(&image),
+    ];
+    let output = ext4kit_without_git(&refused);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("a final snapshot cannot be taken"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--discard-unsnapshotted"),
+        "the escape is named: {stderr}"
+    );
+    assert_eq!(file_hash(&image), image_hash);
+    assert!(sidecar_exists(&image));
+    assert_eq!(base_sha(&fixture.repo, "out"), old_base);
+
+    // --discard-unsnapshotted retires without a snapshot: the old refs
+    // stay where they are, since no git can move them, and the new image
+    // is untracked.
     let args: Vec<String> = vec![
         "create".to_owned(),
         "--track".to_owned(),
@@ -782,39 +963,29 @@ fn a_from_failure_leaves_the_old_image_tracked() {
 }
 
 #[test]
-fn re_creating_without_track_still_gates_and_retires() {
+fn re_creating_without_track_still_snapshots_and_retires() {
     if !git_ready() {
         return;
     }
-    // The old-image gates and the retirement do not need --track: the
-    // refusal fires without it, and --discard-unsnapshotted retires the
-    // old refs while the new image stays untracked.
+    // The final snapshot and the retirement do not need --track: the old
+    // image's work is appended to the chain, the refs retire, and the new
+    // image stays untracked.
     let fixture = fixture(&[("a.txt", "a\n")]);
     let image = fixture.image("out.img");
     create_ok(&fixture.repo, &[], &image);
     let old_base = base_sha(&fixture.repo, "out");
-    let image_hash = file_hash(&image);
+    let host = fixture.directory.path().join("changed.txt");
+    fs::write(&host, "changed\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/a.txt"]);
 
     let add = format!("{}:/opt", arg(&fixture.repo));
     let output = ext4kit(&["create", "--add", add.as_str(), arg(&image).as_str()]);
-    assert!(!output.status.success(), "{output:?}");
+    assert!(output.status.success(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("--discard-unsnapshotted"),
+        String::from_utf8_lossy(&output.stdout).contains("final snapshot:"),
         "{output:?}"
     );
-    assert_eq!(file_hash(&image), image_hash);
-    assert!(sidecar_exists(&image));
-    assert_eq!(base_sha(&fixture.repo, "out"), old_base);
-
-    let output = ext4kit(&[
-        "create",
-        "--discard-unsnapshotted",
-        "--add",
-        add.as_str(),
-        arg(&image).as_str(),
-    ]);
-    assert!(output.status.success(), "{output:?}");
-    let moved = git_stdout(
+    let previous = git_stdout(
         &fixture.repo,
         &[
             "for-each-ref",
@@ -822,8 +993,30 @@ fn re_creating_without_track_still_gates_and_retires() {
             "refs/ext4kit/out/previous",
         ],
     );
-    assert_eq!(moved.lines().count(), 1, "the old refs retired");
+    assert_eq!(
+        previous.lines().count(),
+        2,
+        "the final base and head retired together"
+    );
+    let previous_base = previous
+        .lines()
+        .find(|reference| reference.ends_with("/base"))
+        .expect("the old base was moved");
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", previous_base]),
+        old_base
+    );
     assert!(!sidecar_exists(&image), "the new image is untracked");
+    assert_eq!(base_sha_optional(&fixture.repo, "out"), None);
+}
+
+/// `git rev-parse` of a ref, or `None` when it does not exist.
+fn base_sha_optional(repo: &Path, label: &str) -> Option<String> {
+    let output = git(repo, &["rev-parse", &format!("refs/ext4kit/{label}/base")]);
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).unwrap().trim().to_owned())
 }
 
 #[test]

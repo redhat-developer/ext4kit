@@ -16,6 +16,17 @@ pub mod sidecar;
 pub mod snapshot;
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The current Unix time in seconds, the clock every commit, sidecar and
+/// `previous/` generation is stamped with. A clock before the epoch yields
+/// 0 rather than an error: a timestamp is informative here, never a gate.
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
 
 /// Whether a mapping's host source is a file or a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

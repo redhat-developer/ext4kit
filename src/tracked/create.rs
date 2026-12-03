@@ -10,6 +10,8 @@ use super::{
     commit::{self, BaseOptions},
     normalize_host_path, relative_to, same_repository,
     sidecar::{self, RepoRecord, Sidecar},
+    snapshot::{self, RepoOutcome, SnapshotOptions},
+    unix_now,
 };
 use crate::ext4::reader::ImageReader;
 use crate::host::git::{self, Repo};
@@ -17,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{Instant, UNIX_EPOCH},
+    time::Instant,
 };
 
 /// One `--add` source whose imported content may be tracked, already
@@ -42,6 +44,8 @@ pub struct TrackingFlags {
     pub label: Option<String>,
     pub include_ignored: bool,
     pub replace_mounted: bool,
+    /// Discard the old image's unsnapshotted changes instead of refusing to
+    /// re-create when the final snapshot cannot publish.
     pub discard_unsnapshotted: bool,
     pub verbose: bool,
 }
@@ -143,6 +147,17 @@ pub fn prepare_tracking(
              {found}; its refs are left alone",
             output.display()
         );
+    }
+    // A final snapshot needs git, and git availability cannot change during
+    // the run, so refuse before a --from pull downloads gigabytes that the
+    // retirement would then throw away. The retirement repeats the check:
+    // it is the one that must never truncate the image without a snapshot.
+    if output.exists()
+        && old_tracking.as_ref().is_some_and(|old| !old.foreign)
+        && !flags.discard_unsnapshotted
+        && !git::git_available()
+    {
+        return Err(no_git_refusal(output));
     }
 
     if !flags.track {
@@ -402,13 +417,13 @@ enum SidecarOwnership {
     Foreign { found: String, expected: String },
 }
 
-/// The refusals that guard the output's existing tracked state: the
-/// mounted check, the UUID ownership check and the unsnapshotted-work
-/// refusal. These run before every path through `prepare_tracking` —
-/// including the ones that cannot track (no `--add`, no git) — because
-/// truncating a mounted image or discarding unsnapshotted work must
-/// never happen silently. Needs no git: only the image and the sidecar
-/// are read.
+/// The state and refusal that guard the output's existing tracked state:
+/// the mounted check, the UUID ownership check, and the journal check
+/// that a `--replace-mounted` crash cannot pass. These run before every
+/// path through `prepare_tracking` — including the ones that cannot track
+/// (no `--add`, no git) — because truncating a mounted image must never
+/// happen silently. Needs no git: only the image and the sidecar are
+/// read.
 fn check_old_image_state(
     output: &Path,
     old_sidecar: Option<&Sidecar>,
@@ -433,10 +448,22 @@ fn check_old_image_state(
             )
         })?;
         if state.mounted && !flags.replace_mounted {
+            // A journal with unreplayed transactions needs the kernel to
+            // replay it before any override can publish; naming the wrong
+            // remedy would send the user through the pull to a second
+            // refusal.
+            let remedy = if state.journal_empty {
+                "stop the VM before re-creating (if the VM is known to be dead, \
+                 pass --replace-mounted)"
+            } else {
+                "stop the VM before re-creating, or boot the image once so the \
+                 kernel replays its journal and shut it down cleanly; if the VM \
+                 is known to be dead, run e2fsck -f and pass --replace-mounted, \
+                 or pass --discard-unsnapshotted to discard the unsnapshotted \
+                 changes"
+            };
             bail!(
-                "the old image {} is mounted or was not cleanly unmounted; stop the \
-                 VM before re-creating (if the VM is known to be dead, run e2fsck \
-                 or pass --replace-mounted)",
+                "the old image {} is mounted or was not cleanly unmounted; {remedy}",
                 output.display()
             );
         }
@@ -451,78 +478,321 @@ fn check_old_image_state(
                 expected: sidecar.image_uuid.clone(),
             });
         }
-    }
-    // The final snapshot of the old image lands with the `snapshot`
-    // command, so until then any unsnapshotted work can only be
-    // discarded, never silently.
-    if !flags.discard_unsnapshotted {
-        bail!(
-            "{} has tracked folders; re-creating it would discard any changes \
-             that were never snapshotted. Pass --discard-unsnapshotted to discard \
-             them, or run `ext4kit snapshot` first once it exists",
-            output.display()
-        );
+        // --replace-mounted says the VM is dead, but it cannot replay a
+        // journal: the final snapshot would refuse after the --from pull,
+        // so refuse now instead of downloading gigabytes first.
+        if flags.replace_mounted && !state.journal_empty && !flags.discard_unsnapshotted {
+            bail!(
+                "the old image {} was not cleanly unmounted and its journal is not \
+                 empty; boot the image once so the kernel replays the journal and \
+                 shut it down cleanly, or run e2fsck -f once the VM is stopped; \
+                 pass --discard-unsnapshotted to discard the unsnapshotted changes",
+                output.display()
+            );
+        }
+        return Ok(SidecarOwnership::Owned);
     }
     Ok(SidecarOwnership::Owned)
 }
 
+/// What retiring the old tracking state did, for a wrapper that drives
+/// create as a library and chains the published commits without parsing
+/// the printed report.
+#[derive(Debug, Default)]
+pub struct RetiredTracking {
+    /// The snapshot driver's outcome when it ran. `Some` even when a
+    /// repository failed and the run was allowed to continue only by
+    /// `--discard-unsnapshotted`, so a caller must check
+    /// [`snapshot::SnapshotOutcome::failure`] rather than trust the
+    /// presence of the outcome. `None` when no snapshot ran at all: a
+    /// missing image, no git, or a run-level refusal that was discarded.
+    pub snapshot: Option<snapshot::SnapshotOutcome>,
+    /// The refs moved to `previous/<unix-ts>/`, as `(ref, sha)` pairs. A
+    /// run without git leaves them in place, so this is empty there.
+    pub previous: Vec<(String, String)>,
+}
+
 /// Retires the output's existing tracked state before the image is
-/// truncated: the old refs move to `previous/<unix-ts>/` (when git is
-/// available; without it they are left in place with a warning, since
-/// nothing else can move them) and the old sidecar is removed. A foreign
-/// sidecar describes another image's tracking, so only its file goes —
-/// its refs are never moved.
-pub fn retire_old_tracking(output: &Path, old: Option<&OldTracking>) -> Result<()> {
+/// truncated: a final snapshot of the old image is appended to the label's
+/// chain first, so the work an agent did inside the VM is not lost, and
+/// then the label's refs move to `previous/<unix-ts>/` and the old sidecar
+/// is removed.
+///
+/// The final snapshot is taken after the network work and before the
+/// output is opened, and any refusal leaves the old image byte-identical
+/// and still tracked. When the snapshot cannot publish — a mounted image,
+/// a non-empty journal, an unstable image, a failed repository — the
+/// re-create is refused unless the user passes `--discard-unsnapshotted`,
+/// which drops the unsnapshotted changes and retires the refs anyway.
+/// Publication is not atomic across repositories: a repository that
+/// published before another failed keeps its commit, and a retry finds it
+/// unchanged. Without git nothing can be snapshotted: the run refuses
+/// unless the user discards, and with it warns and leaves the refs in
+/// place.
+///
+/// A missing image has nothing to snapshot, so its refs are simply moved
+/// away. A foreign sidecar describes another image's tracking, so only its
+/// file goes — its refs are never moved.
+pub fn retire_old_tracking(
+    output: &Path,
+    old: Option<&OldTracking>,
+    flags: &TrackingFlags,
+) -> Result<RetiredTracking> {
     let Some(old) = old else {
-        return Ok(());
+        return Ok(RetiredTracking::default());
     };
-    if !old.foreign {
-        let sidecar = &old.sidecar;
-        eprintln!(
-            "note: unsnapshotted changes in {} are being discarded",
-            output.display()
-        );
-        if git::git_available() {
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0);
-            for record in &sidecar.repos {
-                // A checkout that was deleted or is offline has no refs
-                // to move; say so instead of spawning git against it.
-                if !Path::new(&record.root).is_dir() {
-                    eprintln!(
-                        "note: the repository {} of {} no longer exists; its previous \
-                         refs cannot be moved",
-                        record.root, sidecar.label
-                    );
-                    continue;
-                }
-                let repo = Repo::at(&record.root);
-                let moved = repo.move_label_refs_to_previous(&sidecar.label, timestamp)?;
-                for (reference, sha) in moved {
-                    println!(
-                        "previous snapshots of {} kept at {reference} ({sha})",
-                        sidecar.label
-                    );
+    if old.foreign {
+        remove_tracking_files(output)?;
+        return Ok(RetiredTracking::default());
+    }
+    let sidecar = &old.sidecar;
+    if !output.exists() {
+        // A deleted image cannot be read, so there is no final snapshot;
+        // the refs are still retired so a later create is not blocked.
+        let previous = if git::git_available() {
+            move_label_refs_to_previous(sidecar)?
+        } else {
+            warn_refs_left_in_place(output, sidecar);
+            Vec::new()
+        };
+        remove_tracking_files(output)?;
+        return Ok(RetiredTracking {
+            snapshot: None,
+            previous,
+        });
+    }
+    if !git::git_available() {
+        if !flags.discard_unsnapshotted {
+            return Err(no_git_refusal(output));
+        }
+        warn_refs_left_in_place(output, sidecar);
+        announce_discard(output);
+        remove_tracking_files(output)?;
+        return Ok(RetiredTracking::default());
+    }
+
+    // The final snapshot publishes the agent's work before the image is
+    // truncated. `crash_recovery_ok` carries `--replace-mounted` into the
+    // gate: a crash with an empty journal is the marker of a dead VM, not
+    // a lost freeze.
+    let options = final_snapshot_options(output, flags.replace_mounted)?;
+    let (snapshot, refused) = match snapshot::snapshot(output, &options) {
+        Ok(outcome) => {
+            // Warn from the outcome, not the pre-pull state: only the run
+            // itself knows whether the crash override actually suppressed
+            // the freeze gate, and the note in the history must not
+            // disagree with the terminal. A cleanly unmounted image keeps
+            // its proof even when the flag is set; warning on every
+            // re-create would train the user to ignore the real one.
+            if outcome.crash_recovered {
+                eprintln!(
+                    "warning: --replace-mounted: the final snapshot of {} ran without \
+                     a freeze guarantee; use it only for a VM that crashed, was \
+                     killed, or will never resume",
+                    output.display()
+                );
+            }
+            // Report every repository that published or had nothing to
+            // do before deciding anything: publication is not atomic
+            // across repositories, so a later failure does not undo an
+            // earlier publication, and the user must see which
+            // repositories kept their final snapshot.
+            for report in &outcome.repos {
+                match &report.outcome {
+                    RepoOutcome::Published(sha) => {
+                        println!("final snapshot: {sha} in {}", report.root);
+                    }
+                    RepoOutcome::NoChanges => {
+                        println!("final snapshot: no changes in {}", report.root);
+                    }
+                    // `failure` covers every other outcome.
+                    RepoOutcome::Concurrent | RepoOutcome::Planned(_) | RepoOutcome::Failed(_) => {}
                 }
             }
-        } else {
-            eprintln!(
-                "warning: git is not on PATH; the previous tracking refs of {} were \
-                 left in place under refs/ext4kit/{}/",
-                output.display(),
-                sidecar.label
+            for note in &outcome.notes {
+                eprintln!("note: {note}");
+            }
+            for report in &outcome.repos {
+                for note in &report.notes {
+                    eprintln!("note: {}: {note}", report.root);
+                }
+            }
+            if flags.verbose {
+                for report in &outcome.repos {
+                    eprintln!(
+                        "{}: scan {:.1}s, stream {:.1}s, publish {:.1}s",
+                        report.root,
+                        report.phases.scan.as_secs_f32(),
+                        report.phases.stream.as_secs_f32(),
+                        report.phases.publish.as_secs_f32()
+                    );
+                }
+                eprintln!(
+                    "final snapshot finished in {:.1}s",
+                    outcome.elapsed.as_secs_f32()
+                );
+            }
+            let refused = outcome.failure();
+            (Some(outcome), refused)
+        }
+        Err(error) => (None, Some(error)),
+    };
+    if let Some(error) = refused {
+        // The underlying error carries the remedy for a journal or freeze
+        // problem; a failed repository, an exhausted byte budget or a
+        // lock is not fixed by any ext4-specific advice, so the wrapper
+        // only names the escape. The snapshot verb's own flag advice is
+        // removed everywhere: create does not accept those flags.
+        let reason = snapshot::create_refusal_reason(&error);
+        if !flags.discard_unsnapshotted {
+            bail!(
+                "cannot take a final snapshot of {} before re-creating it: {reason}. \
+                 The old image and its sidecar stay in place, and a repository that \
+                 already published keeps its final snapshot; retry once the snapshot \
+                 can publish, or pass --discard-unsnapshotted to discard the \
+                 unsnapshotted changes",
+                output.display()
             );
         }
+        // The discard override covers a failed publish, never a live image
+        // or another image's sidecar. Between the pre-pull check and now
+        // the VM may have mounted the image, or another process may have
+        // replaced it, so re-run the pre-truncation gates before trusting
+        // the override with the file. This is the only extra open, on the
+        // failure-plus-discard path.
+        match check_old_image_state(output, Some(sidecar), flags)? {
+            SidecarOwnership::Foreign { found, expected } => {
+                eprintln!(
+                    "warning: the sidecar of {} records image {expected} but the image \
+                     is {found}; its refs are left alone",
+                    output.display()
+                );
+                remove_tracking_files(output)?;
+                return Ok(RetiredTracking::default());
+            }
+            SidecarOwnership::Owned => {}
+        }
+        if snapshot.is_some() {
+            eprintln!(
+                "warning: the final snapshot of {} did not publish in every repository: {reason}",
+                output.display()
+            );
+        } else {
+            eprintln!(
+                "warning: could not take a final snapshot of {}: {reason}",
+                output.display()
+            );
+        }
+        announce_discard(output);
+    }
+    let previous = move_label_refs_to_previous(sidecar)?;
+    remove_tracking_files(output)?;
+    Ok(RetiredTracking { snapshot, previous })
+}
+
+/// Why an owned sidecar cannot be retired on a machine without git: no
+/// final snapshot and no ref move are possible, so only an explicit
+/// discard can proceed.
+fn no_git_refusal(output: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} has tracked folders, but git is not on PATH, so a final snapshot \
+         cannot be taken; put git on PATH, or pass --discard-unsnapshotted to \
+         discard the unsnapshotted changes",
+        output.display()
+    )
+}
+
+/// The final snapshot's switches: the `snapshot` verb's defaults, with the
+/// image bounding what one run may stream and the crash-recovery override
+/// coming from `--replace-mounted`.
+fn final_snapshot_options(image: &Path, crash_recovery_ok: bool) -> Result<SnapshotOptions> {
+    let image_bytes = fs::metadata(image)
+        .with_context(|| {
+            format!(
+                "cannot read {}: no final snapshot is possible",
+                image.display()
+            )
+        })?
+        .len();
+    Ok(SnapshotOptions {
+        max_blob_bytes: snapshot::DEFAULT_MAX_BLOB_BYTES,
+        max_total_bytes: image_bytes,
+        unix_time: unix_now(),
+        allow_unstable: false,
+        ignore_uuid: false,
+        crash_recovery_ok,
+        before_publish: None,
+        after_build: None,
+        dry_run: false,
+    })
+}
+
+/// Moves the old label's refs to `previous/<unix-ts>/`, prints every moved
+/// ref with its SHA so the agent's last commit stays recoverable after the
+/// image itself is destroyed, and returns the moved `(ref, sha)` pairs.
+fn move_label_refs_to_previous(sidecar: &Sidecar) -> Result<Vec<(String, String)>> {
+    let timestamp = unix_now();
+    let mut previous = Vec::new();
+    for record in &sidecar.repos {
+        // A checkout that was deleted or is offline has no refs to move;
+        // say so instead of spawning git against it.
+        if !Path::new(&record.root).is_dir() {
+            eprintln!(
+                "note: the repository {} of {} no longer exists; its previous \
+                 refs cannot be moved",
+                record.root, sidecar.label
+            );
+            continue;
+        }
+        let repo = Repo::at(&record.root);
+        for (reference, sha) in repo.move_label_refs_to_previous(&sidecar.label, timestamp)? {
+            println!(
+                "previous snapshots of {} kept at {reference} ({sha})",
+                sidecar.label
+            );
+            previous.push((reference, sha));
+        }
+    }
+    Ok(previous)
+}
+
+fn warn_refs_left_in_place(output: &Path, sidecar: &Sidecar) {
+    eprintln!(
+        "warning: git is not on PATH; the previous tracking refs of {} were \
+         left in place under refs/ext4kit/{}/",
+        output.display(),
+        sidecar.label
+    );
+}
+
+fn announce_discard(output: &Path) {
+    eprintln!(
+        "note: unsnapshotted changes in {} are being discarded",
+        output.display()
+    );
+}
+
+/// Removes the old sidecar and the snapshot report derived from it. The
+/// report names the old image's UUID, label and head SHAs, so leaving it
+/// after the truncation would present a destroyed image as current; it is
+/// derived data, though, so a removal failure is a warning rather than a
+/// failed create.
+fn remove_tracking_files(output: &Path) -> Result<()> {
+    let report = snapshot::report::path_for(output);
+    match fs::remove_file(&report) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "warning: cannot remove the stale snapshot report {}: {error}",
+            report.display()
+        ),
     }
     fs::remove_file(Sidecar::path_for(output)).map_err(|error| {
         anyhow::anyhow!(
             "cannot remove the old sidecar {}: {error}",
             Sidecar::path_for(output).display()
         )
-    })?;
-    Ok(())
+    })
 }
 
 /// Steps 6 and 7: the base refs (one commit per repository, parented on
@@ -542,12 +812,9 @@ pub fn finish_tracking(
         // The image is the only source of the bytes, so it bounds them:
         // a sparse or crafted file cannot make the run stream more than
         // an image's worth of data.
-        max_blob_bytes: 100 * 1024 * 1024,
+        max_blob_bytes: snapshot::DEFAULT_MAX_BLOB_BYTES,
         max_total_bytes: image_size_mib as u64 * 1024 * 1024,
-        unix_time: std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0),
+        unix_time: unix_now(),
     };
     let result = commit::write_base_refs(output, &prepared.mappings, &options);
     let outcome = match result {
@@ -740,37 +1007,30 @@ mod tests {
     }
 
     #[test]
-    fn unsnapshotted_work_is_refused_until_discarded() {
+    fn an_owned_sidecar_hands_back_for_retirement() {
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("out.img");
         sidecar_of(&image(&output, false), "out")
             .write(&output)
             .unwrap();
 
-        let error = prepare_tracking(&[], &output, &TrackingFlags::default())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("--discard-unsnapshotted"), "{error}");
-        // The refusal left both the image and the sidecar in place.
-        assert_eq!(Sidecar::load(&output).unwrap().label, "out");
-    }
-
-    #[test]
-    fn discarding_unsnapshotted_work_hands_the_sidecar_back() {
-        let directory = tempfile::tempdir().unwrap();
-        let output = directory.path().join("out.img");
-        sidecar_of(&image(&output, false), "out")
-            .write(&output)
-            .unwrap();
-        let flags = TrackingFlags {
-            discard_unsnapshotted: true,
-            ..Default::default()
-        };
-        let (prepared, old) = prepare_tracking(&[], &output, &flags).unwrap();
-        assert!(prepared.is_none());
-        let old = old.expect("the old sidecar is handed back for retirement");
-        assert_eq!(old.sidecar.label, "out");
-        assert!(!old.foreign);
+        // The unsnapshotted work no longer blocks prepare: retirement takes
+        // the final snapshot instead, so the sidecar is handed back with or
+        // without --discard-unsnapshotted.
+        for flags in [
+            TrackingFlags::default(),
+            TrackingFlags {
+                discard_unsnapshotted: true,
+                ..Default::default()
+            },
+        ] {
+            let (prepared, old) = prepare_tracking(&[], &output, &flags).unwrap();
+            assert!(prepared.is_none());
+            let old = old.expect("the old sidecar is handed back for retirement");
+            assert_eq!(old.sidecar.label, "out");
+            assert!(!old.foreign);
+            assert!(Sidecar::path_for(&output).exists());
+        }
     }
 
     #[test]
@@ -780,15 +1040,15 @@ mod tests {
         let _uuid = image(&output, false);
         sidecar_of(&[0x11; 16], "other").write(&output).unwrap();
 
-        // The foreign check returns before the unsnapshotted refusal: the
-        // work this sidecar describes is not this image's to discard.
+        // The foreign check returns before any snapshot: the work this
+        // sidecar describes is not this image's to discard.
         let (prepared, old) = prepare_tracking(&[], &output, &TrackingFlags::default()).unwrap();
         assert!(prepared.is_none());
         let old = old.expect("the foreign sidecar is reported");
         assert!(old.foreign);
         // Retirement removes the file; a foreign sidecar's refs are never
         // moved, so retirement needs no git at all.
-        retire_old_tracking(&output, Some(&old)).unwrap();
+        retire_old_tracking(&output, Some(&old), &TrackingFlags::default()).unwrap();
         assert!(!Sidecar::path_for(&output).exists());
     }
 
@@ -807,13 +1067,19 @@ mod tests {
             error.contains("mounted or was not cleanly unmounted"),
             "{error}"
         );
-        // Both gates pass only when explicitly overridden.
-        let flags = TrackingFlags {
-            replace_mounted: true,
+        // Discarding is not a way past the mounted gate.
+        let discard = TrackingFlags {
             discard_unsnapshotted: true,
             ..Default::default()
         };
-        let (prepared, old) = prepare_tracking(&[], &output, &flags).unwrap();
+        assert!(prepare_tracking(&[], &output, &discard).is_err());
+        // --replace-mounted alone passes: the final snapshot treats the
+        // crash marker as a dead VM, not a lost freeze.
+        let replace = TrackingFlags {
+            replace_mounted: true,
+            ..Default::default()
+        };
+        let (prepared, old) = prepare_tracking(&[], &output, &replace).unwrap();
         assert!(prepared.is_none());
         assert!(old.is_some());
     }
@@ -821,40 +1087,202 @@ mod tests {
     #[test]
     fn retiring_without_an_old_sidecar_does_nothing() {
         let directory = tempfile::tempdir().unwrap();
-        retire_old_tracking(&directory.path().join("out.img"), None).unwrap();
+        retire_old_tracking(
+            &directory.path().join("out.img"),
+            None,
+            &TrackingFlags::default(),
+        )
+        .unwrap();
+    }
+
+    /// A 16 MiB image holding the repository's `a.txt` at `/opt/src`, with
+    /// its base ref and the sidecar create leaves behind.
+    fn tracked_image(directory: &Path, repo: &Repo) -> PathBuf {
+        use crate::ext4::{PosixMetadata, format::EXT4_ROOT_INO};
+
+        let mut builder = crate::ext4::test_support::fresh_builder().unwrap();
+        let meta = PosixMetadata::default();
+        let opt = builder.mkdir(EXT4_ROOT_INO, "opt", None).unwrap();
+        let src = builder.mkdir(opt, "src", None).unwrap();
+        builder.add_file(src, "a.txt", b"a\n", &meta).unwrap();
+        let image = directory.join("out.img");
+        let uuid = builder.superblock.s_uuid;
+        builder
+            .write_to_file(image.to_str().expect("a UTF-8 temp path"))
+            .unwrap();
+
+        let root = normalize_host_path(&repo.root);
+        let mapping = Mapping {
+            host: root.clone(),
+            image: "/opt/src".to_owned(),
+            kind: MappingKind::Dir,
+            repo: Some(root.clone()),
+            repo_relative: String::new(),
+        };
+        let options = BaseOptions {
+            label: "out".to_owned(),
+            include_ignored: false,
+            max_blob_bytes: 1 << 20,
+            max_total_bytes: 16 << 20,
+            unix_time: 0,
+        };
+        let outcome =
+            commit::write_base_refs(&image, std::slice::from_ref(&mapping), &options).unwrap();
+        Sidecar {
+            tool: "ext4kit test".to_owned(),
+            created_unix: 0,
+            image_uuid: sidecar::uuid_hex(&uuid),
+            label: "out".to_owned(),
+            include_ignored: false,
+            mappings: vec![mapping],
+            repos: vec![RepoRecord {
+                root,
+                base_commit: outcome.repos[0].base_commit.clone(),
+                dirty_at_create: false,
+            }],
+        }
+        .write(&image)
+        .unwrap();
+        image
+    }
+
+    /// Rewrites `/opt/src/a.txt` in the image, the agent work a final
+    /// snapshot must capture.
+    fn change_image_file(image: &Path) {
+        use crate::ext4::Ext4ImageBuilder;
+
+        let mut builder = Ext4ImageBuilder::open(image).unwrap();
+        let directory = builder
+            .resolve_directory("/opt/src")
+            .unwrap()
+            .expect("the directory was written");
+        let ino = builder
+            .lookup_dir_entry(directory, "a.txt")
+            .unwrap()
+            .expect("the file was written");
+        builder
+            .replace_file_contents(ino, &b"changed\n"[..], 8)
+            .unwrap();
+        builder
+            .write_to_file(image.to_str().expect("a UTF-8 temp path"))
+            .unwrap();
     }
 
     #[test]
-    fn retiring_an_owned_sidecar_moves_its_refs_and_removes_the_file() {
+    fn retiring_publishes_a_final_snapshot_first() {
         let Some((directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
             return;
         };
-        let output = directory.path().join("out.img");
-        let base = head(&repo);
-        assert!(git(&repo, &["update-ref", "refs/ext4kit/out/base", &base]));
+        let image = tracked_image(directory.path(), &repo);
+        change_image_file(&image);
+        let sidecar = Sidecar::load(&image).unwrap();
+
+        let retired = retire_old_tracking(
+            &image,
+            Some(&OldTracking {
+                sidecar,
+                foreign: false,
+            }),
+            &TrackingFlags::default(),
+        )
+        .unwrap();
+
+        assert!(!Sidecar::path_for(&image).exists());
+        // The structured result carries the commit a wrapper can chain on.
+        let outcome = retired.snapshot.expect("the final snapshot ran");
+        assert_eq!(outcome.repos.len(), 1);
+        assert!(matches!(
+            outcome.repos[0].outcome,
+            RepoOutcome::Published(_)
+        ));
+        assert_eq!(retired.previous.len(), 2, "base and head retired");
+        // The unsnapshotted work moved into previous/, not into the void.
+        let moved = refs(&repo);
+        let previous_head = moved
+            .lines()
+            .find(|reference| reference.ends_with("/head"))
+            .unwrap_or_else(|| panic!("no previous head in {moved}"));
+        assert!(previous_head.starts_with("refs/ext4kit/out/previous/"));
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo.root)
+            .args(["show", &format!("{previous_head}:a.txt")])
+            .output()
+            .unwrap();
+        assert!(shown.status.success());
+        assert_eq!(shown.stdout, b"changed\n");
+        assert!(!repo.label_in_use("out").unwrap());
+    }
+
+    /// The sidecar of an image whose repository still exists but which maps
+    /// no paths, so its final snapshot cannot publish.
+    fn unmappable_tracked_image(directory: &Path, repo: &Repo) -> (PathBuf, Sidecar) {
+        let output = directory.join("out.img");
         let mut record = sidecar_of(&image(&output, false), "out");
         record.repos.push(RepoRecord {
             root: normalize_host_path(&repo.root),
-            base_commit: base,
+            base_commit: head(repo),
             dirty_at_create: false,
         });
         record.write(&output).unwrap();
+        (output, record)
+    }
+
+    #[test]
+    fn a_failed_final_snapshot_refuses_retirement() {
+        let Some((directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let (output, sidecar) = unmappable_tracked_image(directory.path(), &repo);
+        let base = head(&repo);
+        assert!(git(&repo, &["update-ref", "refs/ext4kit/out/base", &base]));
+
+        let error = retire_old_tracking(
+            &output,
+            Some(&OldTracking {
+                sidecar,
+                foreign: false,
+            }),
+            &TrackingFlags::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--discard-unsnapshotted"), "{error}");
+        // The wrapper names the repository's reason, not a journal remedy
+        // that cannot fix an unmappable sidecar.
+        assert!(error.contains("maps no paths"), "{error}");
+        assert!(!error.contains("e2fsck"), "{error}");
+        // Failing safe: the sidecar and every ref are exactly as they were.
+        assert!(Sidecar::path_for(&output).exists());
+        assert!(repo.label_in_use("out").unwrap());
+        assert!(!refs(&repo).contains("previous/"), "{}", refs(&repo));
+    }
+
+    #[test]
+    fn discarding_retires_when_the_final_snapshot_cannot_publish() {
+        let Some((directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let (output, sidecar) = unmappable_tracked_image(directory.path(), &repo);
+        let base = head(&repo);
+        assert!(git(&repo, &["update-ref", "refs/ext4kit/out/base", &base]));
+        let flags = TrackingFlags {
+            discard_unsnapshotted: true,
+            ..Default::default()
+        };
 
         retire_old_tracking(
             &output,
             Some(&OldTracking {
-                sidecar: record,
+                sidecar,
                 foreign: false,
             }),
+            &flags,
         )
         .unwrap();
         assert!(!Sidecar::path_for(&output).exists());
         assert!(!repo.label_in_use("out").unwrap());
-        assert!(
-            refs(&repo).contains("refs/ext4kit/out/previous/"),
-            "{}",
-            refs(&repo)
-        );
+        assert!(refs(&repo).contains("refs/ext4kit/out/previous/"));
     }
 
     #[test]
@@ -1079,6 +1507,84 @@ mod tests {
     }
 
     #[test]
+    fn discarding_never_truncates_an_image_mounted_since_prepare() {
+        let Some((directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output = directory.path().join("out.img");
+        let base = head(&repo);
+        assert!(git(&repo, &["update-ref", "refs/ext4kit/out/base", &base]));
+        // The VM mounted the image after the pre-pull check: the snapshot's
+        // FreezeLost is no longer covered by --discard-unsnapshotted.
+        let mut record = sidecar_of(&image(&output, true), "out");
+        record.repos.push(RepoRecord {
+            root: normalize_host_path(&repo.root),
+            base_commit: base,
+            dirty_at_create: false,
+        });
+        record.write(&output).unwrap();
+
+        let error = retire_old_tracking(
+            &output,
+            Some(&OldTracking {
+                sidecar: record,
+                foreign: false,
+            }),
+            &TrackingFlags {
+                discard_unsnapshotted: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("mounted or was not cleanly unmounted"),
+            "{error}"
+        );
+        assert!(Sidecar::path_for(&output).exists());
+        assert!(!refs(&repo).contains("previous/"), "{}", refs(&repo));
+    }
+
+    #[test]
+    fn discarding_after_a_midpull_image_swap_leaves_the_refs_alone() {
+        let Some((directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output = directory.path().join("out.img");
+        let _uuid = image(&output, false);
+        let base = head(&repo);
+        assert!(git(&repo, &["update-ref", "refs/ext4kit/out/base", &base]));
+        // Another process replaced the image after the pre-pull check, so
+        // the sidecar now names a different filesystem. Retiring its refs
+        // would move another image's history: only its files go.
+        let mut record = sidecar_of(&[0x11; 16], "out");
+        record.repos.push(RepoRecord {
+            root: normalize_host_path(&repo.root),
+            base_commit: base.clone(),
+            dirty_at_create: false,
+        });
+        record.write(&output).unwrap();
+
+        let retired = retire_old_tracking(
+            &output,
+            Some(&OldTracking {
+                sidecar: record,
+                foreign: false,
+            }),
+            &TrackingFlags {
+                discard_unsnapshotted: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(retired.snapshot.is_none());
+        assert!(retired.previous.is_empty());
+        assert!(!Sidecar::path_for(&output).exists());
+        assert!(refs(&repo).contains("refs/ext4kit/out/base"));
+        assert!(!refs(&repo).contains("previous/"), "{}", refs(&repo));
+    }
+
+    #[test]
     fn a_vanished_repository_root_does_not_block_retirement() {
         let Some((directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
             return;
@@ -1093,14 +1599,19 @@ mod tests {
         });
         record.write(&output).unwrap();
 
-        // Nothing can be moved from a checkout that is gone, but the
-        // sidecar is still retired, so a later create is not blocked.
+        // Nothing can be moved from a checkout that is gone; its failed
+        // snapshot is discarded with the override, so the sidecar is still
+        // retired and a later create is not blocked.
         retire_old_tracking(
             &output,
             Some(&OldTracking {
                 sidecar: record,
                 foreign: false,
             }),
+            &TrackingFlags {
+                discard_unsnapshotted: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         assert!(!Sidecar::path_for(&output).exists());

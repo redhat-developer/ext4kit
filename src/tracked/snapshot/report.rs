@@ -92,6 +92,7 @@ pub fn to_value(
             "expected": mismatch.expected,
             "found": mismatch.found,
         })),
+        "crash_recovered": outcome.crash_recovered,
         "notes": outcome.notes,
         "repos": outcome
             .repos
@@ -300,6 +301,7 @@ mod tests {
             notes: Vec::new(),
             gates: Vec::new(),
             uuid_mismatch: None,
+            crash_recovered: false,
             elapsed: Duration::from_millis(1500),
         };
         let sidecar = Sidecar {
@@ -391,6 +393,7 @@ mod tests {
             notes: Vec::new(),
             gates: Vec::new(),
             uuid_mismatch: None,
+            crash_recovered: false,
             elapsed: Duration::ZERO,
         };
         let sidecar = Sidecar {
