@@ -815,3 +815,317 @@ fn output_image_size_mib(
         (None, _) => Ok(host_size),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext4::reader::ImageReader;
+    use crate::host::git::{Repo, test_support::repo_fixture};
+    use crate::tracked::sidecar::Sidecar;
+    use std::path::PathBuf;
+
+    fn options_for(source: &Path, target: &str, allow_untracked: bool) -> CreateOptions {
+        CreateOptions {
+            host_paths: vec![HostPath::new(source, target)],
+            size_mib: Some(16),
+            tracking: Some(TrackingOptions {
+                allow_untracked,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn default_options_write_a_journaled_image() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("out.img");
+        let report = create(&output, &CreateOptions::default()).unwrap();
+        assert_eq!(report.size_mib, 16);
+        assert!(report.tracking.is_none());
+        assert!(report.retired.is_none());
+        assert!(report.warnings.is_empty());
+        let (_, state) = ImageReader::open(&output).unwrap();
+        assert!(
+            state.has_journal,
+            "a derived Default must produce the safe, journaled image"
+        );
+    }
+
+    #[test]
+    fn a_tracked_create_reports_the_uuid_and_refs() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        let report = create(&output, &options_for(repository.path(), "/opt", false)).unwrap();
+
+        let fs_uuid_hex = report.fs_uuid_hex();
+        let tracking = report.tracking.expect("the create is tracked");
+        assert_eq!(tracking.label, "out");
+        assert_eq!(tracking.sidecar_path, Sidecar::path_for(&output));
+        assert_eq!(tracking.repos.len(), 1);
+        let base = &tracking.repos[0];
+        assert_eq!(base.refs.base, "refs/ext4kit/out/base");
+        assert_eq!(base.refs.head, "refs/ext4kit/out/head");
+        assert_eq!(base.refs.chain, "refs/ext4kit/out/");
+        assert_eq!(
+            repo.rev_parse_optional(&base.refs.base).unwrap(),
+            Some(base.base_commit.clone())
+        );
+        assert_eq!(fs_uuid_hex, Sidecar::load(&output).unwrap().image_uuid);
+    }
+
+    /// Makes the base ref an unwritable path: a non-empty directory where
+    /// the loose ref file has to go. Git removes an empty directory but
+    /// cannot replace one holding an entry, and `for-each-ref` still
+    /// succeeds, so the label pre-check passes and the write itself fails.
+    fn block_the_base_ref(repo: &Repo) {
+        let base = repo.root.join(".git/refs/ext4kit/out/base");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("keep"), "").unwrap();
+    }
+
+    #[test]
+    fn a_failed_ref_write_removes_the_image_by_default() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        block_the_base_ref(&repo);
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+
+        let result = create(&output, &options_for(repository.path(), "/opt", false));
+        assert!(result.is_err(), "a failed ref write must fail the create");
+        assert!(!output.exists(), "the image just written is removed");
+        assert_eq!(
+            repo.rev_parse_optional("refs/ext4kit/out/base").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failed_ref_write_is_a_warning_when_untracked_is_allowed() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        block_the_base_ref(&repo);
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+
+        let report = create(&output, &options_for(repository.path(), "/opt", true))
+            .expect("allow_untracked keeps the image");
+        assert!(output.exists());
+        assert!(report.tracking.is_none());
+        assert!(matches!(
+            report.warnings.as_slice(),
+            [Warning::TrackingUnavailable { image, .. }] if image == &output
+        ));
+        assert_eq!(
+            repo.rev_parse_optional("refs/ext4kit/out/base").unwrap(),
+            None
+        );
+    }
+
+    /// Makes `Sidecar::write` fail after the base refs exist: the atomic
+    /// write stages `<sidecar>.tmp` and renames it into place, so a
+    /// directory at that staging path fails the write. A directory at the
+    /// final sidecar path would fail earlier, in `prepare_tracking`.
+    fn block_the_sidecar(output: &Path) {
+        let mut blocker = output.as_os_str().to_os_string();
+        blocker.push(".ext4kit-tracked.tmp");
+        fs::create_dir_all(PathBuf::from(blocker)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_sidecar_write_removes_the_image_and_its_refs() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        block_the_sidecar(&output);
+
+        let result = create(&output, &options_for(repository.path(), "/opt", false));
+        assert!(result.is_err(), "a failed sidecar write fails the create");
+        assert!(!output.exists(), "the image just written is removed");
+        assert!(!Sidecar::path_for(&output).exists());
+        assert_eq!(
+            repo.rev_parse_optional("refs/ext4kit/out/base").unwrap(),
+            None,
+            "the base ref is removed by SHA"
+        );
+    }
+
+    #[test]
+    fn a_failed_sidecar_write_is_a_warning_when_untracked_is_allowed() {
+        let Some((repository, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        block_the_sidecar(&output);
+
+        let report = create(&output, &options_for(repository.path(), "/opt", true))
+            .expect("allow_untracked keeps the image");
+        assert!(output.exists());
+        assert!(!Sidecar::path_for(&output).exists());
+        assert!(report.tracking.is_none());
+        assert!(matches!(
+            report.warnings.as_slice(),
+            [Warning::TrackingUnavailable { image, .. }] if image == &output
+        ));
+        assert_eq!(
+            repo.rev_parse_optional("refs/ext4kit/out/base").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn add_destination_preserves_windows_drive_prefix() {
+        let host_path = HostPath::parse(r"C:\\work\\hosts:/etc").unwrap();
+        assert_eq!(host_path.source(), Path::new(r"C:\\work\\hosts"));
+        assert_eq!(host_path.target(), "/etc");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn add_without_destination_preserves_forward_slash_drive_path() {
+        let host_path = HostPath::parse("C:/work/hosts").unwrap();
+        assert_eq!(host_path.source(), Path::new("C:/work/hosts"));
+        assert_eq!(host_path.target(), "/");
+    }
+
+    #[test]
+    fn extended_windows_drive_path_is_not_a_destination_separator() {
+        let host_path = HostPath::parse(r"\\?\C:/work/hosts").unwrap();
+        assert_eq!(host_path.source(), Path::new(r"\\?\C:\work\hosts"));
+        assert_eq!(host_path.target(), "/");
+        let host_path = HostPath::parse(r"\\?\C:/work/hosts:/etc").unwrap();
+        assert_eq!(host_path.source(), Path::new(r"\\?\C:\work\hosts"));
+        assert_eq!(host_path.target(), "/etc");
+        let host_path = HostPath::parse(r"\\?\C:\work\hosts").unwrap();
+        assert_eq!(host_path.source(), Path::new(r"\\?\C:\work\hosts"));
+        assert_eq!(host_path.target(), "/");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn new_normalizes_a_verbatim_source_like_parse() {
+        // A `Path` built by an embedder bypasses the CLI string parser; it
+        // must reach Win32 in the same form, or opening it fails.
+        let built = HostPath::new(r"\\?\C:/work/hosts", "/etc");
+        let parsed = HostPath::parse(r"\\?\C:/work/hosts:/etc").unwrap();
+        assert_eq!(built.source(), Path::new(r"\\?\C:\work\hosts"));
+        assert_eq!(built, parsed);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn new_leaves_a_verbatim_shaped_source_alone_off_windows() {
+        // On Unix a leading `\\?\` is an ordinary file name.
+        let built = HostPath::new(r"\\?\C:/work/hosts", "/etc");
+        assert_eq!(built.source(), Path::new(r"\\?\C:/work/hosts"));
+    }
+
+    #[test]
+    fn a_size_below_the_minimum_is_reported_before_the_source_is_inspected() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = CreateOptions {
+            host_paths: vec![HostPath::new(directory.path().join("missing"), "/opt")],
+            size_mib: Some(8),
+            ..Default::default()
+        };
+        let output = directory.path().join("out.img");
+        let error = create(&output, &options).unwrap_err().to_string();
+        assert!(error.contains("at least 16 MiB"), "{error}");
+        assert!(!error.contains("cannot inspect"), "{error}");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn root_add_source_has_a_specific_error() {
+        let error = HostPath::parse("/").unwrap_err();
+        assert!(error.to_string().contains("filesystem root"));
+    }
+
+    #[test]
+    fn directory_target_can_supply_another_destination_path() {
+        let base = tempfile::tempdir().unwrap();
+        let directory = base.path().join("b");
+        fs::create_dir_all(&directory).unwrap();
+        let file = base.path().join("c");
+        fs::write(&file, "c\n").unwrap();
+        let additions = [
+            Addition::from_host_path(&HostPath::new(&directory, "/a")).unwrap(),
+            Addition::from_host_path(&HostPath::new(&file, "/a/b")).unwrap(),
+        ];
+        let directories = destination_directories(&additions);
+        assert!(directories.contains("/a/b"));
+        assert!(reject_target_collisions(&additions, &directories).is_ok());
+    }
+
+    #[test]
+    fn routes_explicit_transports() {
+        assert_eq!(
+            BaseImage::parse("docker://example/image").unwrap(),
+            BaseImage::Registry("example/image".to_owned())
+        );
+        assert_eq!(
+            BaseImage::parse("docker-daemon:alpine:latest").unwrap(),
+            BaseImage::Docker("alpine:latest".to_owned())
+        );
+        assert_eq!(
+            BaseImage::parse("containers-storage:alpine").unwrap(),
+            BaseImage::Podman("alpine".to_owned())
+        );
+        assert_eq!(
+            BaseImage::parse("alpine:latest").unwrap(),
+            BaseImage::Auto("alpine:latest".to_owned())
+        );
+        assert!(BaseImage::parse("oci:/tmp/layout").is_err());
+        // No transport may carry an empty name, and a registry reference
+        // must not repeat its prefix: `RemoteImage::resolve` takes the
+        // bare reference, so the second one would become part of it.
+        for empty in [
+            "",
+            "docker://",
+            "docker-daemon:",
+            "containers-storage:",
+            "docker://docker://example/image",
+        ] {
+            assert!(BaseImage::parse(empty).is_err(), "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn remote_resolution_requires_a_bare_reference() {
+        // The enum stores a bare reference; a directly built
+        // `BaseImage::Registry` carrying the prefix must fail at the
+        // reference parser instead of resolving something else.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(RemoteImage::resolve("docker://example/image"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn local_size_adds_twenty_percent_and_a_512_mib_buffer() {
+        assert_eq!(local_image_size_mib(100 * 1024 * 1024).unwrap(), 632);
+    }
+
+    #[test]
+    fn sizing_combines_from_image_and_host_additions_without_explicit_size() {
+        assert_eq!(output_image_size_mib(128, Some(640), true).unwrap(), 768);
+    }
+
+    #[test]
+    fn sizing_uses_only_the_from_image_when_there_are_no_host_additions() {
+        assert_eq!(output_image_size_mib(128, Some(640), false).unwrap(), 640);
+    }
+
+    #[test]
+    fn sizing_uses_the_host_tree_estimate_without_a_from_image() {
+        assert_eq!(output_image_size_mib(128, None, true).unwrap(), 128);
+    }
+}
