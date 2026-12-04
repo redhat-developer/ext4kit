@@ -6,7 +6,7 @@ pub mod remote;
 use crate::{
     ext4::format::EXT4_ROOT_INO,
     ext4::format::xattr::parse_xattr_name,
-    ext4::{Ext4ImageBuilder, PosixMetadata},
+    ext4::{BuilderWarning, Ext4ImageBuilder, PosixMetadata},
 };
 use anyhow::{Context, Result};
 use flate2::read::MultiGzDecoder;
@@ -105,7 +105,8 @@ pub fn apply_layer(builder: &mut Ext4ImageBuilder, reader: impl Read) -> Result<
         let Some((name, parents)) = path.split_last() else {
             // The layer root ("./") carries the metadata of "/".
             if kind == EntryType::Directory {
-                let metadata = entry_metadata(&mut entry)?;
+                let (metadata, skipped) = entry_metadata(&mut entry)?;
+                record_skipped_xattrs(builder, skipped);
                 builder.set_inode_metadata(EXT4_ROOT_INO, &metadata)?;
             }
             continue;
@@ -130,7 +131,8 @@ pub fn apply_layer(builder: &mut Ext4ImageBuilder, reader: impl Read) -> Result<
         }
 
         let parent = builder.ensure_directory(&parents, true)?;
-        let metadata = entry_metadata(&mut entry)?;
+        let (metadata, skipped) = entry_metadata(&mut entry)?;
+        record_skipped_xattrs(builder, skipped);
         match kind {
             EntryType::Directory => match builder.lookup_dir_entry(parent, name)? {
                 // An existing directory keeps its children.
@@ -241,7 +243,16 @@ fn link_name<R: Read>(entry: &tar::Entry<'_, R>) -> Result<Vec<u8>> {
         .ok_or_else(|| anyhow::anyhow!("link entry has no target"))
 }
 
-fn entry_metadata<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<PosixMetadata> {
+/// Hands the xattr names an entry had to skip to the builder's report.
+fn record_skipped_xattrs(builder: &mut Ext4ImageBuilder, skipped: Vec<String>) {
+    for name in skipped {
+        builder.push_warning(BuilderWarning::UnsupportedXattr { name });
+    }
+}
+
+/// The entry's metadata, plus the xattr names that cannot be represented
+/// and were skipped.
+fn entry_metadata<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<(PosixMetadata, Vec<String>)> {
     let header = entry.header();
     let mtime = header
         .mtime()
@@ -257,6 +268,7 @@ fn entry_metadata<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<PosixMetadat
         mtime,
         ..Default::default()
     };
+    let mut skipped = Vec::new();
     if let Some(extensions) = entry.pax_extensions().context("invalid PAX extensions")? {
         for extension in extensions {
             let extension = extension.context("invalid PAX extension")?;
@@ -268,7 +280,7 @@ fn entry_metadata<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<PosixMetadat
                 continue;
             };
             if parse_xattr_name(name).is_err() {
-                eprintln!("warning: skipping unsupported xattr {name:?}");
+                skipped.push(name.to_owned());
                 continue;
             }
             metadata
@@ -276,7 +288,7 @@ fn entry_metadata<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<PosixMetadat
                 .insert(name.to_owned(), extension.value_bytes().to_vec());
         }
     }
-    Ok(metadata)
+    Ok((metadata, skipped))
 }
 
 fn device<R: Read>(entry: &tar::Entry<'_, R>, major: bool) -> Result<u32> {

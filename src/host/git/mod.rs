@@ -99,14 +99,13 @@ pub(crate) mod test_support {
     use std::fs;
 
     /// A git fixture: an initialized repository with identity config and
-    /// an initial commit. Returns `None` (with a note) when git is
-    /// missing, unless `EXT4KIT_REQUIRE_GIT` is set.
+    /// an initial commit. Returns `None` silently when git is missing,
+    /// unless `EXT4KIT_REQUIRE_GIT` is set, which panics instead.
     pub(crate) fn repo_fixture(files: &[(&str, &str)]) -> Option<(tempfile::TempDir, Repo)> {
         if !git_available() {
             if std::env::var_os("EXT4KIT_REQUIRE_GIT").is_some() {
                 panic!("EXT4KIT_REQUIRE_GIT is set but git was not found");
             }
-            eprintln!("note: git not found; skipping git-backed unit tests");
             return None;
         }
         let directory = tempfile::tempdir().expect("a fresh temp directory");

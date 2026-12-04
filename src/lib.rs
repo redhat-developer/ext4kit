@@ -16,6 +16,11 @@
 //! - [`api`]: the entry points a wrapper calls, taking plain data and
 //!   returning typed reports.
 
+// The library never writes to the terminal: warnings and progress travel
+// through [`api::Events`] and the reports. Only the `ext4kit` binary, a
+// separate crate root, prints.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 pub mod api;
 pub mod ext4;
 pub mod host;

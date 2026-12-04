@@ -1,6 +1,9 @@
 use clap::{Args, Parser, Subcommand};
 use ext4kit::{
-    api::{self, BaseImage, CreateOptions, HostPath, ReplacePolicy, TrackingOptions, Warning},
+    api::{
+        self, BaseImage, CreateOptions, CreateReport, Events, HostPath, Phase, ReplacePolicy,
+        TrackingOptions, Warning,
+    },
     ext4::Ext4ImageBuilder,
     host::HostTree,
     tracked::{
@@ -17,6 +20,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
 };
 
 #[derive(Debug, Parser)]
@@ -320,12 +324,12 @@ fn main() -> ExitCode {
                 label,
                 include_ignored,
                 allow_untracked: true,
-                verbose,
             }),
             replace: ReplacePolicy {
                 replace_mounted,
                 discard_unsnapshotted,
             },
+            verbose,
         })
         .map(|()| ExitCode::SUCCESS),
         Command::Snapshot {
@@ -363,9 +367,14 @@ struct CreateArgs {
     root_owner: Option<(u32, u32)>,
     tracking: Option<TrackingOptions>,
     replace: ReplacePolicy,
+    /// Print phase timings and per-repository details.
+    verbose: bool,
 }
 
 fn run_create(args: CreateArgs) -> anyhow::Result<()> {
+    let events = Arc::new(CliEvents {
+        verbose: args.verbose,
+    });
     let options = CreateOptions {
         host_paths: args
             .add
@@ -379,12 +388,125 @@ fn run_create(args: CreateArgs) -> anyhow::Result<()> {
         no_journal: false,
         tracking: args.tracking,
         replace: args.replace,
+        events: Some(events),
     };
+    println!(
+        "Creating ext4 filesystem image from {} addition(s) at {}...",
+        args.add.len(),
+        args.output.display()
+    );
     let report = api::create(&args.output, &options)?;
-    for warning in &report.warnings {
+    println!(
+        "Ext4 image successfully generated at: {}",
+        args.output.display()
+    );
+    render_create_report(&report, args.verbose);
+    Ok(())
+}
+
+/// The CLI's view of a create: warnings are rendered as they arrive and
+/// phases drive the progress lines, which keeps the library itself silent.
+struct CliEvents {
+    verbose: bool,
+}
+
+impl Events for CliEvents {
+    fn warning(&self, warning: &Warning) {
         print_warning(warning);
     }
-    Ok(())
+
+    fn phase(&self, phase: Phase) {
+        match phase {
+            Phase::Scanning => {
+                if self.verbose {
+                    eprintln!("scanning the host trees...");
+                }
+            }
+            Phase::Pulling => println!("Importing base image..."),
+            Phase::Importing { done, total } => {
+                if self.verbose {
+                    eprintln!("importing addition {done}/{total}...");
+                }
+            }
+            Phase::Streaming => {
+                if self.verbose {
+                    eprintln!("streaming the image into the snapshot...");
+                }
+            }
+            Phase::Publishing => {
+                if self.verbose {
+                    eprintln!("writing the tracking baseline...");
+                }
+            }
+        }
+    }
+}
+
+/// Renders the parts of a create report the library returns instead of
+/// printing: the retired image's final snapshot, the moved refs and the
+/// tracking baseline.
+fn render_create_report(report: &CreateReport, verbose: bool) {
+    if let Some(retired) = &report.retired {
+        if let Some(outcome) = &retired.snapshot {
+            for repo in &outcome.repos {
+                match &repo.outcome {
+                    RepoOutcome::Published(sha) => {
+                        println!("final snapshot: {sha} in {}", repo.root);
+                    }
+                    RepoOutcome::NoChanges => {
+                        println!("final snapshot: no changes in {}", repo.root);
+                    }
+                    _ => {}
+                }
+            }
+            for note in &outcome.notes {
+                eprintln!("note: {note}");
+            }
+            for repo in &outcome.repos {
+                for note in &repo.notes {
+                    eprintln!("note: {}: {note}", repo.root);
+                }
+            }
+            if verbose {
+                for repo in &outcome.repos {
+                    eprintln!(
+                        "{}: scan {:.1}s, stream {:.1}s, publish {:.1}s",
+                        repo.root,
+                        repo.phases.scan.as_secs_f32(),
+                        repo.phases.stream.as_secs_f32(),
+                        repo.phases.publish.as_secs_f32()
+                    );
+                }
+                eprintln!(
+                    "final snapshot finished in {:.1}s",
+                    outcome.elapsed.as_secs_f32()
+                );
+            }
+        }
+        for (reference, sha) in &retired.previous {
+            println!(
+                "previous snapshots of {} kept at {reference} ({sha})",
+                retired.label
+            );
+        }
+    }
+    if let Some(tracking) = &report.tracking {
+        for note in &tracking.notes {
+            eprintln!("note: {note}");
+        }
+        for base in &tracking.repos {
+            println!(
+                "tracking baseline: {} -> {} in {}",
+                base.refs.base, base.base_commit, base.root
+            );
+        }
+        if verbose {
+            eprintln!(
+                "tracking baseline written in {:.1}s",
+                tracking.elapsed.as_secs_f32()
+            );
+        }
+    }
 }
 
 /// Renders one library warning; the text and the flag advice live here,
@@ -407,6 +529,82 @@ fn print_warning(warning: &Warning) {
         ),
         Warning::PartialRefCleanup { repo, reason } => {
             eprintln!("warning: cannot remove the base refs in {repo}: {reason}");
+        }
+        Warning::ForeignSidecar {
+            image,
+            recorded,
+            found,
+        } => eprintln!(
+            "warning: the sidecar of {} records image {recorded} but the image is \
+             {found}; its refs are left alone",
+            image.display()
+        ),
+        Warning::GitNotOnPath { image } => eprintln!(
+            "warning: git is not on PATH; folder tracking is disabled for {}",
+            image.display()
+        ),
+        Warning::OverlappingTargets { image } => eprintln!(
+            "warning: overlapping --add targets: folder tracking disabled for {}",
+            image.display()
+        ),
+        Warning::OverlappingHostPaths { image } => eprintln!(
+            "warning: overlapping --add host paths in one repository: folder tracking \
+             disabled for {}",
+            image.display()
+        ),
+        Warning::MappingNotInRepository { source } => eprintln!(
+            "note: {} is not inside a git repository; this mapping is not tracked",
+            source.display()
+        ),
+        Warning::MappingOutsideRepository { source, repository } => eprintln!(
+            "note: cannot place {} under its repository {}; this mapping is not tracked",
+            source.display(),
+            repository.display()
+        ),
+        Warning::DirtyAtCreate { repo } => eprintln!(
+            "warning: uncommitted changes in {repo} are part of the baseline. \
+             Commit or stash them before applying a snapshot: cherry-pick \
+             refuses to overwrite local changes, and agent edits to files that \
+             are untracked now need `git apply`. Commit first for the smoothest \
+             review."
+        ),
+        Warning::ArtifactDirectoryNotIgnored { directory, .. } => eprintln!(
+            "note: {directory}/ is neither ignored nor tracked; it will appear \
+             in every snapshot diff — consider adding it to .gitignore"
+        ),
+        Warning::FinalSnapshotWithoutFreeze { image } => eprintln!(
+            "warning: --replace-mounted: the final snapshot of {} ran without \
+             a freeze guarantee; use it only for a VM that crashed, was \
+             killed, or will never resume",
+            image.display()
+        ),
+        Warning::FinalSnapshotFailed { image, reason } => eprintln!(
+            "warning: the final snapshot of {} did not publish in every repository: {reason}",
+            image.display()
+        ),
+        Warning::FinalSnapshotNotTaken { image, reason } => eprintln!(
+            "warning: could not take a final snapshot of {}: {reason}",
+            image.display()
+        ),
+        Warning::DiscardingUnsnapshotted { image } => eprintln!(
+            "note: unsnapshotted changes in {} are being discarded",
+            image.display()
+        ),
+        Warning::RepositoryMissing { root, label } => eprintln!(
+            "note: the repository {root} of {label} no longer exists; its previous \
+             refs cannot be moved"
+        ),
+        Warning::RefsLeftInPlace { image, label } => eprintln!(
+            "warning: git is not on PATH; the previous tracking refs of {} were \
+             left in place under refs/ext4kit/{label}/",
+            image.display()
+        ),
+        Warning::SparseFallback { path, reason } => eprintln!(
+            "warning: could not mark {} sparse ({reason}); creating it dense is slower",
+            path.display()
+        ),
+        Warning::UnsupportedXattr { name } => {
+            eprintln!("warning: skipping unsupported xattr {name:?}");
         }
     }
 }
