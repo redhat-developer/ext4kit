@@ -55,26 +55,33 @@ their raw bytes instead of being deleted, and names the walk classifies as
 host-incompatible are reported, never auto-renamed. A single file larger than
 100 MiB is left out of the baseline — HEAD's version is kept where present —
 and reported as a note, and the run as a whole is bounded by the image size.
-The `ext4kit snapshot` command turns image state into commits on
-`refs/ext4kit/<label>/head`.
+`ext4kit snapshot` appends the image's current state to
+`refs/ext4kit/<label>/head` as a commit parented on the previous `head` (or
+the baseline). The guest filesystem must be frozen for the run: a snapshot
+publishes only when the image shows the freeze held — `needs_recovery`
+clear and the journal empty — and, on a journal-less image, when every
+inode the walk visited still has the same `ctime`, `mtime`, `size` and link
+count. A fired gate refuses the run unless `--allow-unstable` records it and
+publishes anyway. The commit carries the mapped paths; unmapped `HEAD`
+paths are carried forward unchanged, and devices, FIFOs, sockets and
+metadata git cannot represent are reported, never silently renamed. Each
+run writes a JSON report beside the image and prints the `git show`,
+`git diff`, `git cherry-pick` and `git apply -3` commands that review and
+apply the commit; `--dry-run` plans without writing anything. Publication
+is per repository, one compare-and-swap moves `head`, and a repository that
+fails does not undo one that published. See
+[Tracked folders and snapshots](tracked-folders.md).
 
-Re-creating over a tracked image takes a final snapshot of it first, so
-the unsnapshotted work in the tracked paths is appended to the chain
-rather than refused, and the previous refs then move under
-`refs/ext4kit/<label>/previous/<timestamp>/`. Only the paths recorded in
-the sidecar are snapshotted; changes elsewhere in the image are destroyed
-with it. When that snapshot cannot publish — the image is still mounted,
-the journal is not empty, a path changed while it was read, or a
-repository is unavailable — the re-create refuses unless
-`--discard-unsnapshotted` discards the work. `--replace-mounted` covers a
-crash that left the journal empty; a crash whose transactions were not
-replayed still needs a boot or `--discard-unsnapshotted`. Neither flag
-skips a final snapshot that can publish: they only override a refusal.
-Both hold with or without `--track`, since those gates protect the old
-image, not the new one. A sidecar whose recorded image UUID does not match
-the image is foreign: it is reported and removed, its refs are never
-moved, and a label it happens to use still collides. Tracking is off by
-default: a plain `create` writes only the image.
+Re-creating over a tracked image takes a final snapshot of it first and
+moves the old refs under `refs/ext4kit/<label>/previous/<timestamp>/`;
+when that snapshot cannot publish, the re-create refuses unless
+`--discard-unsnapshotted` discards the work (`--replace-mounted` covers a
+crash that left the journal empty). Only the paths recorded in the sidecar
+are captured, and a re-create destroys the rest of the old image. These
+rules hold with or without `--track`, since they protect the old image.
+Tracking is off by default: a plain `create` writes only the image. See
+[Tracked folders and snapshots](tracked-folders.md) for the foreign-sidecar
+handling, the gates and recovery.
 
 ## Metadata API
 
@@ -140,7 +147,7 @@ those made by `mke2fs`, are rejected. The image size is fixed. See
   big-endian, no checksum features; mke2fs-compatible sizes), so the guest
   kernel recovers a crashed VM by replaying it on mount. Smaller images get
   none, mirroring mke2fs. The snapshot reader never replays a journal; a
-  non-empty one is refused.
+  non-empty one is refused by default, and `create` never publishes one.
 - Sparse files, inline/shared xattrs, and SELinux validation are not
   implemented yet.
 - Created images are sparse files (automatically on Linux, and via NTFS

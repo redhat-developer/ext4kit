@@ -6,7 +6,7 @@ It is intended to make application files available to Linux VMs through ext4 dis
 
 ## Status
 
-The formatter supports files, directories, symlinks, special nodes, extents, POSIX metadata, xattrs, POSIX ACLs, host-directory traversal, and streaming OCI image import.
+The formatter supports files, directories, symlinks, special nodes, extents, POSIX metadata, xattrs, POSIX ACLs, host-directory traversal, streaming OCI image import, and tracked folders: a git baseline per repository plus snapshots of the image's state that can be reviewed with `git diff` and applied with `git cherry-pick`.
 
 ## Quick start
 
@@ -98,35 +98,36 @@ baseline; HEAD paths whose names cannot exist on the host are kept from HEAD
 instead of being deleted. A single file larger than 100 MiB stays out of the
 baseline (HEAD's version is kept where present) and is reported as a note, so
 a sparse or crafted image cannot turn the baseline into an unbounded copy.
-The label defaults to the image file name; pass `--label` when several images
-share one, and `--verbose` to print how long the baseline took to write.
+The label defaults to the image file stem; pass `--label` when several images
+share a basename, and `--verbose` to print how long the baseline took to
+write.
 
 ```powershell
 cargo run -- create --track --add C:\work\repo:/opt output.img
 # tracking baseline: refs/ext4kit/output/base -> <sha> in C:/work/repo
+# ... the agent works inside the VM ...
+cargo run -- snapshot output.img
 ```
 
-Later, `ext4kit snapshot` turns the image's state into commits on
+`ext4kit snapshot` appends the image's current state to the label's chain on
 `refs/ext4kit/<label>/head`, so the agent's work can be reviewed with
-`git diff` and applied with `git cherry-pick`. `--include-ignored` puts
-gitignored paths into the baseline and every snapshot of the label.
-Re-creating over a tracked image takes a final snapshot of it first, so
-unsnapshotted work in the tracked paths is appended to the chain rather
-than refused, and the old refs then move to
-`refs/ext4kit/<label>/previous/<timestamp>/`. Only the paths recorded in
-the sidecar are snapshotted; changes elsewhere in the image are destroyed
-with it. When that snapshot cannot publish — the image is still mounted,
-its journal is not empty, a path changed while it was read, or a
-repository is unavailable — the re-create refuses unless
-`--discard-unsnapshotted` discards the work. `--replace-mounted` covers a
-crash that left the journal empty; a crash whose transactions were not
-replayed still needs a boot or `--discard-unsnapshotted`. Neither flag
-skips a final snapshot that can publish: they only override a refusal.
-Both refusals hold with or without `--track`, and so does retiring the
-previous baseline refs. A sidecar whose recorded image UUID does not match
-the image is foreign (a copied sidecar, a wrapper mix-up): it is reported
-and removed, its refs are never moved, and a label it happens to use still
-collides.
+`git diff refs/ext4kit/<label>/base refs/ext4kit/<label>/head` and applied
+with `git cherry-pick` or a piped `git apply -3`. Freeze the guest
+filesystem for the duration of the run: the snapshot refuses a live image,
+a non-empty journal, or a path that changed while it was read. `--dry-run`
+prints the planned changes and writes nothing, and a JSON report beside the
+image records what each repository did.
+
+`--include-ignored` puts gitignored paths into the baseline and every
+snapshot of the label. Re-creating over a tracked image takes a final
+snapshot of it first and moves the old refs to
+`refs/ext4kit/<label>/previous/<timestamp>/`; when that snapshot cannot
+publish, the re-create refuses unless `--discard-unsnapshotted` discards
+the work (`--replace-mounted` covers a crash with an empty journal). Only
+the paths recorded in the sidecar are captured, and a re-create destroys
+the rest of the old image. See
+[Tracked folders and snapshots](docs/tracked-folders.md) for the full
+rules, the publication gates and recovery.
 
 ### Editing an image
 
@@ -192,4 +193,5 @@ Windows, and skip those checks with a note when it is missing. CI
 - [Architecture](docs/architecture.md)
 - [Supported features](docs/supported-features.md)
 - [Editing images](docs/editing.md)
+- [Tracked folders and snapshots](docs/tracked-folders.md)
 - [Roadmap and intended workflows](docs/roadmap.md)

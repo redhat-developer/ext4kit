@@ -74,7 +74,7 @@ The library is layered; a module uses only the layers above it:
 | `src/vfs/edit.rs` | Path-level edits with coreutils semantics (`remove_path`, `make_directory`, `chmod_path`, `chown_path`, `write_path`, `test_path`, ...) behind `ext4kit edit` |
 | `src/host/` | Host directory import (`dua-core` walk) and sizing; `tree.rs` is the pre-scanned `HostTree` arena |
 | `src/host/git/` | The git machinery folder tracking drives: command hygiene and env scrubbing (`mod.rs`), `Repo`, tree listings, dirty paths and label refs (`repo.rs`), the check-attr batch and conversion routes (`attrs.rs`), git's eol/binary heuristics and the spool (`text.rs`), the `ExactLen` framing writer (`exact_len.rs`), the persistent check-ignore session (`check_ignore.rs`), cat-file/hash-object (`objects.rs`), the fast-import stream writer (`fast_import.rs`) |
-| `src/tracked/` | The tracked-folder layer, reading images only through `ext4::reader::ImageReader`: the sidecar (`sidecar.rs`), name classification (`names.rs`), the image walk (`scan.rs`), `commit.rs`, which turns a scan into the base or head commit, `snapshot/`, the publication gates, and `create.rs`, the create-time gates, repository discovery and retirement of old tracking |
+| `src/tracked/` | The tracked-folder layer, reading images only through `ext4::reader::ImageReader`: the sidecar (`sidecar.rs`), name classification (`names.rs`), the image walk (`scan.rs`), `commit.rs`, which turns a scan into the base or head commit, `snapshot/` (`mod.rs` the run driver, `publish.rs` the per-repository scratch ref and compare-and-swap, `gate.rs` the freeze/journal/stability gates, `report.rs` the JSON report), and `create.rs`, the create-time gates, repository discovery and retirement of old tracking |
 | `src/oci/` | Tar layer application with whiteouts (`mod.rs`), registry pulls (`remote.rs`), Docker/Podman engines (`local.rs`) |
 | `src/main.rs` | Thin clap CLI: argument parsing, sizing and orchestration only. Filesystem logic belongs in the library |
 
@@ -128,9 +128,13 @@ streaming import design.
   they fail instead. `oci.rs` holds `#[ignore]`d `--from` tests that need
   Docker Hub or a Docker engine. `open.rs` reopens created images through
   the library, `edit.rs` runs sequences of `ext4kit edit` calls, and
-  `tracked.rs` covers folder tracking at create time, skipping with a note
-  when git is missing (`EXT4KIT_REQUIRE_GIT=1` makes it fail instead, like
-  the e2fsprogs pattern).
+  `tracked.rs` covers folder tracking at create time, the snapshot chain
+  (no-change, scratch-ref sweep, concurrency, multi-repository, SHA-256,
+  unborn repositories, the apply round trip) and its live-state gates
+  (freeze and journal refusals, journal-less stability, `ERROR_FS`, drifted
+  counters, container magics, Windows sharing), skipping with a note when
+  git is missing (`EXT4KIT_REQUIRE_GIT=1` makes it fail instead, like the
+  e2fsprogs pattern).
 - Build small images in memory with `Ext4ImageBuilder::new(16)`, then call
   `create_root_dir()`, `create_lost_and_found()` and `reserve_inodes()`
   (`ext4::test_support::fresh_builder()` does this). Assert by reading back

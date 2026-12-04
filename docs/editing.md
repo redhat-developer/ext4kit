@@ -56,6 +56,14 @@ metadata checksums) are rejected before anything is written. An image that a
 Linux VM mounted read-write may also be rejected; run `e2fsck -f` on it, or
 rebuild it.
 
+`ext4kit snapshot` is the read-only counterpart. It opens the image with the
+snapshot reader, which tolerates the on-disk state a running VM leaves
+(`needs_recovery`, a non-empty journal, drifted free counters) as far as
+reading goes; the snapshot's gates decide whether a frozen read may be
+published. `edit` still requires a clean, unmounted image, because it
+rewrites the image in place. See
+[Tracked folders and snapshots](tracked-folders.md).
+
 The image cannot grow. Create it with enough headroom (`create --size`) for
 what later edits add.
 
