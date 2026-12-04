@@ -8,6 +8,7 @@
 
 use super::{Events, Phase, TrackedRefs, Warning};
 use crate::{
+    error::Error,
     ext4::Ext4ImageBuilder,
     ext4::format::EXT4_ROOT_INO,
     host::HostTree,
@@ -25,11 +26,12 @@ use crate::{
         sidecar,
     },
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -77,7 +79,7 @@ impl HostPath {
     /// Parses `host-path` or `host-path:/absolute/image/path` into one
     /// addition. A bare host path targets the image root; a `C:/` Windows
     /// drive prefix is not treated as a destination separator.
-    pub fn parse(spec: &str) -> Result<Self> {
+    pub fn parse(spec: &str) -> Result<Self, Error> {
         let destination_separator = spec
             .rfind(":/")
             .filter(|&index| !is_windows_drive_separator(spec, index));
@@ -86,7 +88,7 @@ impl HostPath {
                 let source = &spec[..separator];
                 let target = normalize_destination(&spec[separator + 1..])?;
                 if source.is_empty() {
-                    bail!("add source cannot be empty");
+                    return Err(Error::InvalidInput("add source cannot be empty".to_owned()));
                 }
                 let source = PathBuf::from(normalize_verbatim_source(source));
                 validate_add_source(&source)?;
@@ -149,7 +151,7 @@ pub enum BaseImage {
 impl BaseImage {
     /// Parses the CLI's `--from` syntax into a transport and a bare
     /// reference. An empty name is invalid, whatever the transport.
-    pub fn parse(spec: &str) -> Result<Self> {
+    pub fn parse(spec: &str) -> Result<Self, Error> {
         Ok(if let Some(name) = spec.strip_prefix("docker-daemon:") {
             Self::Docker(non_empty(name, spec)?.to_owned())
         } else if let Some(name) = spec.strip_prefix("containers-storage:") {
@@ -158,12 +160,16 @@ impl BaseImage {
             // `RemoteImage::resolve` takes a bare reference, so a second
             // prefix would otherwise be parsed as part of the reference.
             if reference.is_empty() || reference.starts_with("docker://") {
-                bail!("invalid image reference {spec:?}");
+                return Err(Error::InvalidInput(format!(
+                    "invalid image reference {spec:?}"
+                )));
             }
             Self::Registry(reference.to_owned())
         } else if spec.starts_with("oci:") {
             // In containers tooling `oci:` names a local OCI layout directory.
-            bail!("OCI layout directories are not supported; use docker://REFERENCE")
+            return Err(Error::InvalidInput(
+                "OCI layout directories are not supported; use a registry reference".to_owned(),
+            ));
         } else {
             Self::Auto(non_empty(spec, spec)?.to_owned())
         })
@@ -172,9 +178,11 @@ impl BaseImage {
 
 /// Rejects an empty image name before a lookup can fail later, with the
 /// spec the user wrote.
-fn non_empty<'a>(name: &'a str, spec: &str) -> Result<&'a str> {
+fn non_empty<'a>(name: &'a str, spec: &str) -> Result<&'a str, Error> {
     if name.is_empty() {
-        bail!("invalid image reference {spec:?}");
+        return Err(Error::InvalidInput(format!(
+            "invalid image reference {spec:?}"
+        )));
     }
     Ok(name)
 }
@@ -326,15 +334,15 @@ pub struct RetiredReport {
 ///
 /// The image is written before tracking runs, so the returned report
 /// describes a complete filesystem even when the tracking state is
-/// missing. Errors so far are `anyhow` values; a typed error enum replaces
-/// them in a later step.
+/// missing. A tracking failure after the write is [`Error::TrackingFailed`]
+/// unless `options.tracking.allow_untracked` kept the image.
 ///
 /// **Blocking.** The call is synchronous and does the whole import on the
 /// calling thread. With `options.base` set it also creates and drives an
 /// internal Tokio runtime, so it must not be called from inside another
 /// runtime's async context: an async caller should run it on a blocking
 /// worker (`spawn_blocking`) or a plain thread.
-pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
+pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport, Error> {
     let mut reporter = Reporter::new(options.events.clone());
     // The size check runs before the host paths are touched: a requested
     // size the builder would reject is answered without inspecting a
@@ -342,20 +350,24 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
     let requested_size = options
         .size_mib
         .map(|mib| {
-            usize::try_from(mib)
-                .map_err(|_| anyhow!("image size {mib} MiB does not fit this platform"))
+            usize::try_from(mib).map_err(|_| {
+                Error::InvalidInput(format!("image size {mib} MiB does not fit this platform"))
+            })
         })
         .transpose()?;
     if requested_size.is_some_and(|size| size < 16) {
-        bail!("an image must be at least 16 MiB");
+        return Err(Error::InvalidInput(
+            "an image must be at least 16 MiB".to_owned(),
+        ));
     }
     let additions: Vec<Addition> = options
         .host_paths
         .iter()
         .map(Addition::from_host_path)
-        .collect::<Result<_, _>>()?;
+        .collect::<std::result::Result<_, Error>>()?;
     let destination_directories = destination_directories(&additions);
     reject_target_collisions(&additions, &destination_directories)?;
+    reject_output_inside_add_source(output, &additions)?;
 
     let tracking = options.tracking.as_ref();
     let tracking_flags = TrackingFlags {
@@ -382,8 +394,11 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
     // runs on this thread and blocks on it.
     let base = match &options.base {
         Some(base) => {
-            let runtime = tokio::runtime::Runtime::new()?;
-            let source = runtime.block_on(resolve_image(base))?;
+            let runtime = tokio::runtime::Runtime::new().map_err(|source| Error::Io {
+                context: "cannot start the runtime that pulls the base image".to_owned(),
+                source,
+            })?;
+            let source = runtime.block_on(resolve_image(base)).map_err(Error::Oci)?;
             Some((runtime, source))
         }
         None => None,
@@ -391,7 +406,8 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
     let base_size = base
         .as_ref()
         .map(|(_, source)| source.size_mib())
-        .transpose()?;
+        .transpose()
+        .map_err(Error::Oci)?;
     // Retiring the old tracking state runs after the network work — a
     // registry failure must leave the old image tracked, refs and sidecar
     // untouched — but before the host scan: the scan snapshots the tree
@@ -434,24 +450,30 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
         }
     };
     let mut builder = if options.no_journal {
-        Ext4ImageBuilder::new_file_without_journal(image_size_mb, output)?
+        Ext4ImageBuilder::new_file_without_journal(image_size_mb, output)
+            .map_err(|source| create_file_error(output, source))?
     } else {
-        Ext4ImageBuilder::new_file(image_size_mb, output)?
+        Ext4ImageBuilder::new_file(image_size_mb, output)
+            .map_err(|source| create_file_error(output, source))?
     };
     // Creating a file-backed image can fall back to a dense file; report
     // that now, not after the whole import.
     flush_builder_warnings(&mut builder, &mut reporter);
 
-    builder.create_root_dir()?;
-    builder.create_lost_and_found()?;
+    builder.create_root_dir().map_err(builder_failure)?;
+    builder.create_lost_and_found().map_err(builder_failure)?;
     builder.reserve_inodes();
     builder.set_host_owner(options.host_owner);
 
     if let Some((runtime, source)) = &base {
         reporter.phase(Phase::Pulling);
         match source {
-            ImageSource::Local(image) => image.import(&mut builder, runtime.handle())?,
-            ImageSource::Remote(image) => image.import(&mut builder, runtime.handle())?,
+            ImageSource::Local(image) => image
+                .import(&mut builder, runtime.handle())
+                .map_err(oci_failure)?,
+            ImageSource::Remote(image) => image
+                .import(&mut builder, runtime.handle())
+                .map_err(oci_failure)?,
         }
         // Skipped xattrs surface while the layers are applied.
         flush_builder_warnings(&mut builder, &mut reporter);
@@ -468,7 +490,7 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
             total,
         });
         let tree = host_trees.as_ref().map(|trees| &trees[index]);
-        import_addition(&mut builder, &additions[index], tree)?;
+        import_addition(&mut builder, &additions[index], tree).map_err(builder_failure)?;
     }
     if total > 0 {
         reporter.phase(Phase::Importing { done: total, total });
@@ -476,7 +498,9 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
 
     // Applied last so a root entry in a --from layer cannot override it.
     if let Some((uid, gid)) = options.root_owner {
-        builder.set_inode_owner(EXT4_ROOT_INO, uid, gid)?;
+        builder
+            .set_inode_owner(EXT4_ROOT_INO, uid, gid)
+            .map_err(builder_failure)?;
     }
 
     // Covers anything the host import ever reports; taking an empty list is
@@ -484,11 +508,18 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
     flush_builder_warnings(&mut builder, &mut reporter);
 
     let fs_uuid = builder.superblock.s_uuid;
-    builder.write_to_file(
-        output
-            .to_str()
-            .ok_or_else(|| anyhow!("output path is not valid UTF-8: {}", output.display()))?,
-    )?;
+    let output_text = output.to_str().ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "output path is not valid UTF-8: {}",
+            output.display()
+        ))
+    })?;
+    builder
+        .write_to_file(output_text)
+        .map_err(|source| Error::Io {
+            context: format!("cannot write {}", output.display()),
+            source,
+        })?;
 
     // A file-backed builder holds the file mapping, which keeps the image
     // from being removed on Windows; release it before tracking can fail.
@@ -530,10 +561,65 @@ fn flush_builder_warnings(builder: &mut Ext4ImageBuilder, reporter: &mut Reporte
     }
 }
 
+/// Classifies the failure to create the output file. A size with no room
+/// for one block group is [`Error::NoSpace`] (the builder carries it inside
+/// the `io::Error`); a full host volume stays [`Error::Io`] with its
+/// `StorageFull` kind and free-space message, because the remedy is freeing
+/// host storage, not growing the image.
+fn create_file_error(output: &Path, source: std::io::Error) -> Error {
+    let typed_no_space = source
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Error>())
+        .is_some_and(|error| matches!(error, Error::NoSpace));
+    if typed_no_space {
+        return Error::NoSpace;
+    }
+    Error::Io {
+        context: format!("cannot create {}", output.display()),
+        source,
+    }
+}
+
+/// Keeps the typed error a builder operation produced (today
+/// [`Error::NoSpace`]) and wraps anything unclassified as
+/// [`Error::Internal`].
+fn builder_failure(error: anyhow::Error) -> Error {
+    match error.downcast::<Error>() {
+        Ok(error) => error,
+        Err(error) => Error::Internal(error),
+    }
+}
+
+/// Keeps an exhausted image typed as [`Error::NoSpace`] even when the
+/// builder error surfaces while applying an OCI layer; every other import
+/// failure keeps its whole anyhow context chain as [`Error::Oci`].
+fn oci_failure(error: anyhow::Error) -> Error {
+    if any_cause_is_no_space(&error) {
+        Error::NoSpace
+    } else {
+        Error::Oci(error)
+    }
+}
+
+/// Whether `error` or any cause in its chain is [`Error::NoSpace`].
+fn any_cause_is_no_space(error: &anyhow::Error) -> bool {
+    let mut cause: &(dyn std::error::Error + 'static) = error.as_ref();
+    loop {
+        if matches!(cause.downcast_ref::<Error>(), Some(Error::NoSpace)) {
+            return true;
+        }
+        match std::error::Error::source(cause) {
+            Some(source) => cause = source,
+            None => return false,
+        }
+    }
+}
+
 /// Writes the base refs and the sidecar, and decides what a failure means.
 ///
 /// With `allow_untracked` the created image is kept and reported as a
-/// warning; without it the image is removed and the failure is an error.
+/// warning; without it the image is removed and the failure is
+/// [`Error::TrackingFailed`].
 fn finish_or_warn(
     output: &Path,
     fs_uuid: [u8; 16],
@@ -541,32 +627,46 @@ fn finish_or_warn(
     image_size_mib: usize,
     tracking: Option<&TrackingOptions>,
     reporter: &mut Reporter,
-) -> Result<Option<TrackingReport>> {
+) -> Result<Option<TrackingReport>, Error> {
     match finish_tracking(output, fs_uuid, prepared, image_size_mib, reporter) {
         Ok(finished) => Ok(Some(tracking_report(finished))),
         Err(error) => {
             if tracking.is_some_and(|tracking| tracking.allow_untracked) {
                 reporter.warn(Warning::TrackingUnavailable {
                     image: output.to_path_buf(),
-                    reason: format!("{error:#}"),
+                    reason: error.chain(),
                 });
                 return Ok(None);
             }
             // The base refs were rolled back by finish_tracking; removing
             // the image is the last step, so an `Err` leaves nothing but
-            // the refs that cleanup could not delete.
-            let mut message = format!("tracking failed after the image was written: {error:#}");
-            match fs::remove_file(output) {
-                Ok(()) => {
-                    message.push_str(&format!("; the image {} was removed", output.display()));
+            // the refs that cleanup could not delete, which the error's
+            // `leftover_refs` names. A removal that fails is a warning of
+            // its own rather than a second cause pointing the wrong way.
+            let image_removed = match fs::remove_file(output) {
+                Ok(()) => true,
+                Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(remove_error) => {
+                    reporter.warn(Warning::ImageNotRemoved {
+                        image: output.to_path_buf(),
+                        reason: remove_error.to_string(),
+                    });
+                    false
                 }
-                Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(remove_error) => message.push_str(&format!(
-                    "; the image {} could not be removed: {remove_error}",
-                    output.display()
-                )),
-            }
-            Err(anyhow!(message))
+            };
+            let error = match error {
+                Error::TrackingFailed {
+                    leftover_refs,
+                    source,
+                    ..
+                } => Error::TrackingFailed {
+                    leftover_refs,
+                    image_removed,
+                    source,
+                },
+                other => other,
+            };
+            Err(error)
         }
     }
 }
@@ -603,7 +703,7 @@ struct Addition {
 }
 
 impl Addition {
-    fn from_host_path(host_path: &HostPath) -> Result<Self> {
+    fn from_host_path(host_path: &HostPath) -> Result<Self, Error> {
         // `HostPath::parse` and `HostPath::new` already rewrite a verbatim
         // source; doing it here too keeps a struct built any other way
         // (and the `PathBuf` a caller stored) usable.
@@ -616,7 +716,10 @@ impl Addition {
             .expect("additions validate their source name while parsing")
             .to_owned();
         let is_dir = fs::symlink_metadata(&source)
-            .map_err(|error| anyhow!("cannot inspect add source {}: {error}", source.display()))?
+            .map_err(|error| Error::Io {
+                context: format!("cannot inspect add source {}", source.display()),
+                source: error,
+            })?
             .file_type()
             .is_dir();
         Ok(Self {
@@ -706,17 +809,17 @@ fn normalize_verbatim_path(source: PathBuf) -> PathBuf {
 }
 
 /// Rejects filesystem roots, which have no name to place in the image.
-fn validate_add_source(source: &Path) -> Result<()> {
+fn validate_add_source(source: &Path) -> Result<(), Error> {
     match source.file_name().and_then(|name| name.to_str()) {
         Some(_) => Ok(()),
-        None if source.parent().is_none() => bail!(
+        None if source.parent().is_none() => Err(Error::InvalidInput(format!(
             "add source is a filesystem root and cannot be imported as a named image entry: {}",
             source.display()
-        ),
-        None => bail!(
+        ))),
+        None => Err(Error::InvalidInput(format!(
             "add source has no valid UTF-8 file name: {}",
             source.display()
-        ),
+        ))),
     }
 }
 
@@ -733,9 +836,11 @@ fn is_windows_drive_separator(value: &str, index: usize) -> bool {
 }
 
 /// Canonicalizes a destination to an absolute slash-separated image path.
-fn normalize_destination(destination: &str) -> Result<String> {
+fn normalize_destination(destination: &str) -> Result<String, Error> {
     if !destination.starts_with('/') {
-        bail!("destination must be an absolute image path: {destination}");
+        return Err(Error::InvalidInput(format!(
+            "destination must be an absolute image path: {destination}"
+        )));
     }
     let components: Vec<_> = destination
         .split('/')
@@ -745,7 +850,9 @@ fn normalize_destination(destination: &str) -> Result<String> {
         .iter()
         .any(|component| *component == "." || *component == "..")
     {
-        bail!("destination cannot contain '.' or '..': {destination}");
+        return Err(Error::InvalidInput(format!(
+            "destination cannot contain '.' or '..': {destination}"
+        )));
     }
     Ok(if components.is_empty() {
         "/".to_owned()
@@ -777,20 +884,115 @@ fn destination_directories(additions: &[Addition]) -> HashSet<String> {
 fn reject_target_collisions(
     additions: &[Addition],
     destination_directories: &HashSet<String>,
-) -> Result<()> {
+) -> Result<(), Error> {
     let mut targets = HashSet::new();
     for addition in additions {
         let target = addition.target();
         if !targets.insert(target.clone()) {
-            bail!("multiple additions target {target}");
+            return Err(Error::InvalidInput(format!(
+                "multiple additions target {target}"
+            )));
         }
         if destination_directories.contains(&target) && !addition.is_dir {
-            bail!(
-                "addition targets {target}, which is also needed as another addition's destination directory"
-            );
+            return Err(Error::InvalidInput(format!(
+                "addition targets {target}, which is also needed as another addition's \
+                 destination directory"
+            )));
         }
     }
     Ok(())
+}
+
+/// Rejects an output image that lies inside an `--add` source.
+///
+/// `create` creates the output file (sparse, of its full size) before a
+/// streaming import walks the source, and the scanning pass of an
+/// auto-sized create would read an image an earlier run left there. Either
+/// way the import would treat the image as payload and ask for as many
+/// blocks as the whole filesystem has, failing partway through. A source
+/// that is a file cannot contain the output, so only an equal path is
+/// rejected there.
+fn reject_output_inside_add_source(output: &Path, additions: &[Addition]) -> Result<(), Error> {
+    // Without a resolvable location the output cannot be inside a source
+    // either; `new_file` reports the real error when the directory is
+    // missing.
+    let Some(resolved) = comparable_location(output) else {
+        return Ok(());
+    };
+    let resolved = crate::tracked::canonical_normalized(&resolved);
+    for addition in additions {
+        let source = crate::tracked::canonical_normalized(&addition.source);
+        let inside = resolved == source
+            || resolved
+                .strip_prefix(&source)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if inside {
+            return Err(Error::InvalidInput(format!(
+                "output image {} is inside the add source {}: the image is created before \
+                 the source is imported and would be copied into itself; choose an output \
+                 path outside the source",
+                output.display(),
+                addition.source.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The output's location with every existing ancestor resolved, so it can
+/// be compared with a canonical source before the image file exists;
+/// `None` when no ancestor can be resolved.
+///
+/// The deepest existing ancestor is the one canonicalized, not the direct
+/// parent: `src/build/images/out.img` names two directories that may not
+/// exist yet, and resolving only `src/build/images` would fail and silently
+/// skip the containment check on the whole path.
+///
+/// The missing names are read as path components, not with
+/// [`Path::file_name`]: a path such as `src/missing/../out.img` has a
+/// parent ending in `..`, for which `file_name` is `None`. Every `..`
+/// below the existing ancestor implies a component that does not exist, so
+/// the path cannot be opened anyway; keeping the components is enough to
+/// compare it conservatively.
+fn comparable_location(output: &Path) -> Option<PathBuf> {
+    if let Ok(resolved) = fs::canonicalize(output) {
+        return Some(resolved);
+    }
+    // Names below the deepest existing ancestor, nearest last. They cannot
+    // contain symlinks (they do not exist), so appending them to the
+    // canonical ancestor keeps the comparison meaningful.
+    let mut missing: Vec<&OsStr> = vec![reappendable_component(output)?];
+    let mut ancestor = output.parent();
+    while let Some(current) = ancestor {
+        // The empty parent of a single relative component means the
+        // current directory.
+        let existing = if current.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            current
+        };
+        if let Ok(mut resolved) = fs::canonicalize(existing) {
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        missing.push(reappendable_component(current)?);
+        ancestor = current.parent();
+    }
+    None
+}
+
+/// The last component of `path`, spelled as it must be pushed back below a
+/// canonical ancestor. Unlike [`Path::file_name`], this keeps `.` and `..`
+/// instead of returning `None` for a path that ends in them.
+fn reappendable_component(path: &Path) -> Option<&OsStr> {
+    match path.components().next_back()? {
+        Component::Normal(name) => Some(name),
+        Component::CurDir => Some(OsStr::new(".")),
+        Component::ParentDir => Some(OsStr::new("..")),
+        Component::RootDir | Component::Prefix(_) => None,
+    }
 }
 
 enum ImageSource {
@@ -897,6 +1099,9 @@ mod tests {
         assert_send_sync::<BaseImage>();
         assert_send_sync::<Warning>();
         assert_send_sync::<Phase>();
+        assert_send_sync::<Error>();
+        assert_send_sync::<super::super::RepoFailure>();
+        assert_send_sync::<super::super::Gate>();
     }
 
     #[test]
@@ -1016,7 +1221,11 @@ mod tests {
         let output = output_directory.path().join("out.img");
 
         let result = create(&output, &options_for(repository.path(), "/opt", false));
-        assert!(result.is_err(), "a failed ref write must fail the create");
+        let error = result.expect_err("a failed ref write must fail the create");
+        let Error::TrackingFailed { leftover_refs, .. } = &error else {
+            panic!("expected a tracking failure, got {error}");
+        };
+        assert!(leftover_refs.is_empty(), "{leftover_refs:?}");
         assert!(!output.exists(), "the image just written is removed");
         assert_eq!(
             repo.rev_parse_optional("refs/ext4kit/out/base").unwrap(),
@@ -1067,7 +1276,11 @@ mod tests {
         block_the_sidecar(&output);
 
         let result = create(&output, &options_for(repository.path(), "/opt", false));
-        assert!(result.is_err(), "a failed sidecar write fails the create");
+        let error = result.expect_err("a failed sidecar write fails the create");
+        let Error::TrackingFailed { leftover_refs, .. } = &error else {
+            panic!("expected a tracking failure, got {error}");
+        };
+        assert!(leftover_refs.is_empty(), "{leftover_refs:?}");
         assert!(!output.exists(), "the image just written is removed");
         assert!(!Sidecar::path_for(&output).exists());
         assert_eq!(
@@ -1149,6 +1362,62 @@ mod tests {
     }
 
     #[test]
+    fn a_full_host_volume_is_io_not_no_space() {
+        let full = std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "not enough space for a 16 MiB image at out.img: 4 MiB free",
+        );
+        let error = create_file_error(Path::new("out.img"), full);
+        let Error::Io { source, .. } = error else {
+            panic!("expected Io, got {error:?}");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::StorageFull);
+        assert!(source.to_string().contains("not enough space"), "{source}");
+    }
+
+    #[test]
+    fn a_geometry_failure_reaches_the_api_as_no_space() {
+        let geometry = std::io::Error::other(Error::NoSpace);
+        assert!(matches!(
+            create_file_error(Path::new("out.img"), geometry),
+            Error::NoSpace
+        ));
+    }
+
+    #[test]
+    fn an_oci_import_that_exhausts_the_image_is_no_space() {
+        assert!(matches!(
+            oci_failure(anyhow::Error::new(Error::NoSpace)),
+            Error::NoSpace
+        ));
+        // A layer-application context must not hide the typed cause.
+        let contexted = anyhow::Error::new(Error::NoSpace).context("applying an OCI layer");
+        assert!(matches!(oci_failure(contexted), Error::NoSpace));
+        assert!(matches!(
+            oci_failure(anyhow::anyhow!("the registry refused the request")),
+            Error::Oci(_)
+        ));
+    }
+
+    #[test]
+    fn a_host_tree_larger_than_the_image_is_no_space() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("big.bin");
+        std::fs::File::create(&source)
+            .unwrap()
+            .set_len(32 << 20)
+            .unwrap();
+        let output = directory.path().join("out.img");
+        let options = CreateOptions {
+            host_paths: vec![HostPath::new(&source, "/")],
+            size_mib: Some(16),
+            ..Default::default()
+        };
+        let error = create(&output, &options).unwrap_err();
+        assert!(matches!(error, Error::NoSpace), "{error}");
+    }
+
+    #[test]
     fn a_size_below_the_minimum_is_reported_before_the_source_is_inspected() {
         let directory = tempfile::tempdir().unwrap();
         let options = CreateOptions {
@@ -1183,6 +1452,97 @@ mod tests {
         let directories = destination_directories(&additions);
         assert!(directories.contains("/a/b"));
         assert!(reject_target_collisions(&additions, &directories).is_ok());
+    }
+
+    #[test]
+    fn rejects_an_output_inside_an_add_source() {
+        let base = tempfile::tempdir().unwrap();
+        let source = base.path().join("src");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        let additions = [Addition::from_host_path(&HostPath::new(&source, "/opt")).unwrap()];
+
+        let nested = source.join("nested/out.img");
+        let error = reject_output_inside_add_source(&nested, &additions).unwrap_err();
+        assert!(
+            error.to_string().contains("inside the add source"),
+            "{error}"
+        );
+
+        // An existing image left by an earlier run is caught the same way.
+        fs::write(&nested, "").unwrap();
+        assert!(reject_output_inside_add_source(&nested, &additions).is_err());
+
+        // Intermediate directories that do not exist yet must not bypass
+        // the check: the deepest existing ancestor is still the source.
+        let missing = source.join("build/images/out.img");
+        assert!(
+            reject_output_inside_add_source(&missing, &additions).is_err(),
+            "a missing parent chain must not skip the containment check"
+        );
+        // A `..` below the missing directory also names a component that
+        // does not exist; it must not make the location unresolvable and
+        // skip the check.
+        let dotted = source.join("build/../out.img");
+        assert!(
+            reject_output_inside_add_source(&dotted, &additions).is_err(),
+            "a '..' after a missing component must not skip the containment check"
+        );
+
+        // A shared name prefix is not containment.
+        let sibling = base.path().join("src2");
+        fs::create_dir(&sibling).unwrap();
+        assert!(reject_output_inside_add_source(&sibling.join("out.img"), &additions).is_ok());
+        assert!(reject_output_inside_add_source(&base.path().join("out.img"), &additions).is_ok());
+    }
+
+    #[test]
+    fn comparable_location_resolves_missing_parents() {
+        let base = tempfile::tempdir().unwrap();
+        let existing = fs::canonicalize(base.path()).unwrap();
+        let missing = base.path().join("a/b/out.img");
+        assert_eq!(
+            comparable_location(&missing),
+            Some(existing.join("a/b/out.img"))
+        );
+        // `file_name` is `None` for the parent of this path; the component
+        // walk has to keep the missing names and the `..`.
+        assert_eq!(
+            comparable_location(&base.path().join("a/../out.img")),
+            Some(existing.join("a/../out.img"))
+        );
+        // A relative output with no parent at all resolves against the
+        // current directory.
+        assert_eq!(
+            comparable_location(Path::new("out.img")),
+            Some(fs::canonicalize(".").unwrap().join("out.img"))
+        );
+    }
+
+    #[test]
+    fn rejects_an_output_that_is_the_add_source_file() {
+        let base = tempfile::tempdir().unwrap();
+        let source = base.path().join("disk.img");
+        fs::write(&source, "old content\n").unwrap();
+        let additions = [Addition::from_host_path(&HostPath::new(&source, "/")).unwrap()];
+        assert!(reject_output_inside_add_source(&source, &additions).is_err());
+    }
+
+    #[test]
+    fn create_refuses_an_output_inside_the_add_source_without_writing() {
+        let base = tempfile::tempdir().unwrap();
+        let source = base.path().join("src");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a.txt"), "hi\n").unwrap();
+        let output = source.join("out.img");
+        let options = CreateOptions {
+            host_paths: vec![HostPath::new(&source, "/opt")],
+            size_mib: Some(64),
+            ..Default::default()
+        };
+        let error = create(&output, &options).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+        assert!(!output.exists(), "a rejected create writes no image");
+        assert_eq!(fs::read_to_string(source.join("a.txt")).unwrap(), "hi\n");
     }
 
     #[test]

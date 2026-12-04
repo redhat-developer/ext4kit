@@ -25,46 +25,7 @@ use crate::tracked::{
 };
 use anyhow::{Result, anyhow};
 
-/// Why a snapshot must not be published.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Gate {
-    /// The image is mounted and not frozen (a journaled image's
-    /// `needs_recovery` is set), or the freeze was lost during the run.
-    FreezeLost,
-    /// The jbd2 journal still holds unreplayed or uncheckpointed
-    /// transactions.
-    JournalNotEmpty,
-    /// The wrapper's `before_publish` hook refused publication, because
-    /// its own freeze lease is gone.
-    BeforePublish,
-    /// An inode the walk visited changed while the run was reading.
-    Unstable,
-}
-
-impl std::fmt::Display for Gate {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::FreezeLost => write!(
-                formatter,
-                "the image is mounted or the guest freeze was lost (needs_recovery is set); \
-                 freeze the guest filesystem and retry, or run e2fsck -f once the VM is stopped"
-            ),
-            Self::JournalNotEmpty => write!(
-                formatter,
-                "the journal is not empty; quiesce the guest with fsfreeze (sync is not \
-                 enough) or boot the image once so the kernel replays it"
-            ),
-            Self::BeforePublish => write!(
-                formatter,
-                "before_publish refused publication (the wrapper's freeze lease is gone)"
-            ),
-            Self::Unstable => write!(
-                formatter,
-                "paths changed while they were being read; quiesce the guest and retry"
-            ),
-        }
-    }
-}
+pub use crate::error::Gate;
 
 /// What the gates found: the fired gates and, for [`Gate::Unstable`], the
 /// image paths that moved.

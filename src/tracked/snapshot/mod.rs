@@ -23,6 +23,7 @@ pub mod gate;
 pub mod publish;
 pub mod report;
 
+use crate::error::{Error, UuidMismatch};
 use crate::ext4::reader::ImageReader;
 use crate::host::git::discover_repo;
 use crate::tracked::{
@@ -37,9 +38,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use gate::{Gate, GateReport, stability_gates, state_gates};
+pub use crate::error::Gate;
+pub use gate::{GateReport, stability_gates, state_gates};
 pub use publish::{
-    PlannedChanges, RepoChanges, RepoOutcome, RepoPhases, RepoReport, snapshot_repo,
+    PlannedChanges, RepoChanges, RepoFailure, RepoOutcome, RepoPhases, RepoReport, snapshot_repo,
 };
 
 /// The largest file one snapshot includes by default. The `snapshot` verb
@@ -51,26 +53,8 @@ pub const DEFAULT_MAX_BLOB_BYTES: u64 = 100 * 1024 * 1024;
 /// empty journal is publishable on the user's assertion that the VM is
 /// dead, but that is not proof the read was torn-free, so the history
 /// says so instead of looking like a frozen snapshot.
-const CRASH_RECOVERY_NOTE: &str = "the image was not cleanly unmounted; published \
-     with --replace-mounted on the assertion that the VM is dead, without a \
-     freeze guarantee";
-
-/// The flag advice a run-level refusal appends. `create` shares the driver
-/// but not these flags, so it strips the advice through
-/// [`create_refusal_reason`]; keeping the text here means rewording the
-/// bail cannot silently leak a flag create does not accept.
-const ALLOW_UNSTABLE_ADVICE: &str = "; pass --allow-unstable to publish anyway";
-const IGNORE_UUID_ADVICE: &str = "; pass --ignore-uuid to snapshot it anyway";
-
-/// A refusal's text for a caller that is not the `snapshot` verb, with the
-/// advice for flags only that verb accepts removed. `create` takes the
-/// same driver without `--allow-unstable` or `--ignore-uuid`, so naming
-/// them would send its user to a parse error.
-pub fn create_refusal_reason(error: &anyhow::Error) -> String {
-    format!("{error:#}")
-        .replace(ALLOW_UNSTABLE_ADVICE, "")
-        .replace(IGNORE_UUID_ADVICE, "")
-}
+const CRASH_RECOVERY_NOTE: &str = "the image was not cleanly unmounted; published on \
+     the assertion that the VM is dead, without a freeze guarantee";
 
 /// The run-level switches of a snapshot.
 ///
@@ -114,23 +98,9 @@ pub struct RepoSettings<'a> {
     /// Whether files git ignores join the commit, as recorded at create.
     pub include_ignored: bool,
     /// Lines appended to every commit message: the warnings that apply to
-    /// the whole run, such as an `--ignore-uuid` mismatch or the up-front
-    /// gates an `--allow-unstable` run published despite.
+    /// the whole run, such as a UUID-mismatch override or the up-front
+    /// gates an unstable override published despite.
     pub message_note: Option<&'a str>,
-}
-
-/// The image UUID and the sidecar's disagree.
-///
-/// A match is the normal case: the sidecar is the file that ties an image
-/// to its refs. A mismatch — a copied sidecar, a wrapper mix-up — is
-/// refused unless the user takes responsibility with `--ignore-uuid`, and
-/// then it is recorded here and in every commit message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UuidMismatch {
-    /// The UUID the sidecar records, lowercase hex.
-    pub expected: String,
-    /// The UUID the image's superblock holds, lowercase hex.
-    pub found: String,
 }
 
 /// What one run did, across every repository the sidecar records.
@@ -202,21 +172,21 @@ impl SnapshotOutcome {
 /// gate runs before any walk. Each repository is then snapshotted
 /// independently: its failure is a [`RepoOutcome::Failed`] in the outcome,
 /// never a rollback of the repositories that published. A run-level
-/// refusal — a missing sidecar, a UUID mismatch without `--ignore-uuid`,
-/// a fired gate without `--allow-unstable`, an unreadable image — is an
-/// error and writes nothing.
+/// refusal — a missing sidecar, a UUID mismatch without the override, a
+/// fired gate without the override, an unreadable image — is an [`Error`]
+/// and writes nothing.
 ///
 /// With `options.dry_run`, every repository is planned and reported as
 /// [`RepoOutcome::Planned`] without writing a ref, an object or the
 /// sidecar.
-pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutcome> {
+pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutcome, Error> {
     let started = Instant::now();
     let sidecar = Sidecar::load(image)?;
     let (reader, state) = ImageReader::open(image)?;
 
     // The sidecar ties the refs to one filesystem. A mismatch is either a
     // copied sidecar or a wrapper pointing at the wrong image, so no
-    // object is written until the user accepts it with --ignore-uuid.
+    // object is written until the caller accepts it.
     let found = sidecar::uuid_hex(&reader.fs_uuid());
     let uuid_mismatch = (found != sidecar.image_uuid).then(|| UuidMismatch {
         expected: sidecar.image_uuid.clone(),
@@ -225,11 +195,7 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
     if let Some(mismatch) = &uuid_mismatch
         && !options.ignore_uuid
     {
-        bail!(
-            "the image UUID {} does not match the tracking sidecar's {}{IGNORE_UUID_ADVICE}",
-            mismatch.found,
-            mismatch.expected
-        );
+        return Err(Error::UuidMismatch(mismatch.clone()));
     }
 
     // The reader's state warnings are facts about the image the user must
@@ -239,8 +205,7 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
     let mut notes = state.warnings.clone();
     if let Some(mismatch) = &uuid_mismatch {
         notes.push(format!(
-            "the image UUID {} does not match the sidecar's {}; \
-             publishing because of --ignore-uuid",
+            "the image UUID {} does not match the sidecar's {}; publishing anyway",
             mismatch.found, mismatch.expected
         ));
     }
@@ -253,28 +218,25 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
     }
 
     // The freeze gate runs before any walk: a mounted or journal-dirty
-    // image is not read at all unless the user asks to publish anyway.
+    // image is not read at all unless the caller asks to publish anyway.
     let gates = state_gates(&state, options.crash_recovery_ok);
     if !gates.is_empty() && !options.allow_unstable {
-        bail!(
-            "refusing to snapshot {}: {}{ALLOW_UNSTABLE_ADVICE}",
-            image.display(),
-            gate_text(&gates)
-        );
+        let gate = gates[0];
+        return Err(Error::Refused(gate));
     }
 
     let message_note = {
         // Every commit of the run carries the notes that apply to all of
-        // them: the UUID override, the up-front gates an --allow-unstable
-        // run publishes despite, and a --replace-mounted publish, which
-        // records that no freeze proved the read. Per-repository gates
-        // fire after fast-import has finished the commit, so they can
-        // only be reported, never committed.
+        // them: a UUID override, the up-front gates an allow-unstable run
+        // publishes despite, and a crash-recovery publish, which records
+        // that no freeze proved the read. Per-repository gates fire after
+        // fast-import has finished the commit, so they can only be
+        // reported, never committed.
         let mut message_notes = Vec::new();
         if let Some(mismatch) = &uuid_mismatch {
             message_notes.push(format!(
                 "the image UUID {} does not match the tracking sidecar's {}; \
-                 published with --ignore-uuid",
+                 published anyway",
                 mismatch.found, mismatch.expected
             ));
         }
@@ -319,14 +281,19 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
         if mappings.is_empty() {
             repos.push(failed(
                 record,
-                "the tracking sidecar maps no paths into this repository",
+                RepoFailure::Repository(
+                    "the tracking sidecar maps no paths into this repository".to_owned(),
+                ),
             ));
             continue;
         }
         // The root may have moved or vanished since create; snapshotting
         // through a stale root would write into the wrong repository.
         if let Err(error) = check_repository(record) {
-            repos.push(failed(record, &format!("{error:#}")));
+            repos.push(failed(
+                record,
+                RepoFailure::Repository(format!("{error:#}")),
+            ));
             continue;
         }
         let settings = RepoSettings {
@@ -346,7 +313,7 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
             &mut budget,
         ) {
             Ok(report) => repos.push(report),
-            Err(error) => repos.push(failed(record, &format!("{error:#}"))),
+            Err(failure) => repos.push(failed(record, failure)),
         }
     }
 
@@ -361,10 +328,10 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
 }
 
 /// Reports a repository as failed before its build could start.
-fn failed(record: &RepoRecord, reason: &str) -> RepoReport {
+fn failed(record: &RepoRecord, failure: RepoFailure) -> RepoReport {
     RepoReport {
         root: record.root.clone(),
-        outcome: RepoOutcome::Failed(reason.to_owned()),
+        outcome: RepoOutcome::Failed(failure),
         notes: Vec::new(),
         phases: RepoPhases::default(),
         gates: Vec::new(),
@@ -387,32 +354,23 @@ fn check_repository(record: &RepoRecord) -> Result<()> {
         Some(found) if same_repository(&normalize_host_path(&found.root), &record.root) => Ok(()),
         Some(found) => bail!(
             "{} is no longer the root of its git repository ({} is); re-create the image \
-             with --track to start a new chain",
+             with tracking to start a new chain",
             record.root,
             normalize_host_path(&found.root)
         ),
         None => bail!(
-            "{} is no longer a git repository; re-create the image with --track to start \
+            "{} is no longer a git repository; re-create the image with tracking to start \
              a new chain",
             record.root
         ),
     }
 }
 
-/// Joins the gate remedies for a run-level refusal.
-fn gate_text(gates: &[Gate]) -> String {
-    gates
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ext4::PosixMetadata;
-    use crate::ext4::format::{EXT4_FEATURE_INCOMPAT_RECOVER, EXT4_ROOT_INO};
+    use crate::ext4::format::{BLOCK_SIZE, EXT4_FEATURE_INCOMPAT_RECOVER, EXT4_ROOT_INO};
     use crate::ext4::{Ext4ImageBuilder, test_support::fresh_builder};
     use crate::host::git::{Repo, git_available};
     use crate::tracked::{
@@ -620,9 +578,9 @@ mod tests {
         sidecar.image_uuid = "0".repeat(32);
         sidecar.write(&image).unwrap();
 
-        let error = snapshot(&image, &options()).unwrap_err().to_string();
-        assert!(error.contains("does not match"), "{error}");
-        assert!(error.contains("--ignore-uuid"), "{error}");
+        let error = snapshot(&image, &options()).unwrap_err();
+        assert!(matches!(error, Error::UuidMismatch(_)), "{error}");
+        assert!(error.to_string().contains("does not match"), "{error}");
         assert_eq!(head(&repo, "out"), None, "no object is written");
         assert!(pending(&repo, "out").is_empty());
     }
@@ -644,7 +602,7 @@ mod tests {
 
         let mut options = options();
         options.ignore_uuid = true;
-        let outcome = snapshot(&image, &options).expect("--ignore-uuid publishes");
+        let outcome = snapshot(&image, &options).expect("the override publishes");
         let mismatch = outcome.uuid_mismatch.expect("the mismatch is recorded");
         assert_eq!(mismatch.expected, "0".repeat(32));
         assert_eq!(mismatch.found, expected);
@@ -652,7 +610,7 @@ mod tests {
             outcome
                 .notes
                 .iter()
-                .any(|note| note.contains("does not match") && note.contains("--ignore-uuid")),
+                .any(|note| note.contains("does not match") && note.contains("anyway")),
             "{:?}",
             outcome.notes
         );
@@ -715,7 +673,7 @@ mod tests {
 
         let outcome = snapshot(&image, &options()).unwrap();
         assert_eq!(outcome.repos.len(), 1);
-        let RepoOutcome::Failed(reason) = &outcome.repos[0].outcome else {
+        let RepoOutcome::Failed(RepoFailure::Repository(reason)) = &outcome.repos[0].outcome else {
             panic!("expected a failed repo, got {:?}", outcome.repos[0].outcome);
         };
         assert!(reason.contains("no longer exists"), "{reason}");
@@ -753,7 +711,7 @@ mod tests {
         assert_eq!(outcome.repos.len(), 2);
         let first = published(&outcome.repos[0]);
         assert_eq!(head(&one, "out"), Some(first.clone()));
-        let RepoOutcome::Failed(reason) = &outcome.repos[1].outcome else {
+        let RepoOutcome::Failed(RepoFailure::Repository(reason)) = &outcome.repos[1].outcome else {
             panic!("expected a failed repo, got {:?}", outcome.repos[1].outcome);
         };
         assert!(reason.contains("no longer exists"), "{reason}");
@@ -829,15 +787,17 @@ mod tests {
             .copy_from_slice(&(incompat | EXT4_FEATURE_INCOMPAT_RECOVER).to_le_bytes());
         fs::write(&image, bytes).unwrap();
 
-        let error = snapshot(&image, &options()).unwrap_err().to_string();
-        assert!(error.contains("refusing to snapshot"), "{error}");
-        assert!(error.contains("--allow-unstable"), "{error}");
+        let error = snapshot(&image, &options()).unwrap_err();
+        assert!(matches!(error, Error::Refused(Gate::FreezeLost)), "{error}");
+        assert!(
+            error.to_string().contains("refusing to snapshot"),
+            "{error}"
+        );
         assert_eq!(head(&repo, "out"), None);
         assert!(pending(&repo, "out").is_empty());
 
-        // --allow-unstable records the gate, publishes, and puts the gate
-        // in the commit history: the up-front gate is known before the
-        // build.
+        // The override records the gate, publishes, and puts the gate in
+        // the commit history: the up-front gate is known before the build.
         let mut options = options();
         options.allow_unstable = true;
         let outcome = snapshot(&image, &options).unwrap();
@@ -850,6 +810,42 @@ mod tests {
                 && message.contains("freeze was lost"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_nonempty_journal_is_a_typed_run_level_refusal() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let directory = tempfile::tempdir().unwrap();
+        let Some(repo) = init_repo(&directory.path().join("repo")) else {
+            return;
+        };
+        let image = image_with(directory.path(), &[("src/a.txt", b"a\n")]);
+        let root = normalize_host_path(&repo.root);
+        track(&image, &[mapping(&root, "/src")], "out");
+
+        // The default journal is one contiguous run in the inode's inline
+        // extent; s_start (big-endian) at 0x1C marks a pending transaction.
+        let (reader, _state) = ImageReader::open(&image).unwrap();
+        let inum = reader.superblock()._s_journal_inum;
+        let inode = reader.read_inode_fresh(inum).unwrap();
+        let start_hi = u16::from_le_bytes(inode.i_block[18..20].try_into().unwrap());
+        let start_lo = u32::from_le_bytes(inode.i_block[20..24].try_into().unwrap());
+        let block = u64::from(start_lo) | (u64::from(start_hi) << 32);
+        drop(reader);
+        let mut file = fs::OpenOptions::new().write(true).open(&image).unwrap();
+        file.seek(SeekFrom::Start(block * BLOCK_SIZE as u64 + 0x1C))
+            .unwrap();
+        file.write_all(&1u32.to_be_bytes()).unwrap();
+        drop(file);
+
+        let error = snapshot(&image, &options()).unwrap_err();
+        assert!(
+            matches!(error, Error::Refused(Gate::JournalNotEmpty)),
+            "{error}"
+        );
+        assert!(!matches!(error, Error::Internal(_)), "{error}");
+        assert_eq!(head(&repo, "out"), None, "no object is written");
     }
 
     #[test]
@@ -894,27 +890,8 @@ mod tests {
         // report: a wrapper or a reviewer can tell it from a frozen run.
         let sha = published(&outcome.repos[0]);
         let message = commit_message(&repo, &sha);
-        assert!(message.contains("--replace-mounted"), "{message}");
+        assert!(message.contains("not cleanly unmounted"), "{message}");
         assert!(message.contains("freeze guarantee"), "{message}");
-    }
-
-    #[test]
-    fn create_refusals_drop_flags_the_verb_does_not_take() {
-        let gate = anyhow::anyhow!(
-            "refusing to snapshot out.img: the journal is not empty{}",
-            ALLOW_UNSTABLE_ADVICE
-        );
-        let reason = create_refusal_reason(&gate);
-        assert!(reason.contains("journal is not empty"), "{reason}");
-        assert!(!reason.contains("--allow-unstable"), "{reason}");
-
-        let uuid = anyhow::anyhow!(
-            "the image UUID a does not match the tracking sidecar's b{}",
-            IGNORE_UUID_ADVICE
-        );
-        let reason = create_refusal_reason(&uuid);
-        assert!(reason.contains("does not match"), "{reason}");
-        assert!(!reason.contains("--ignore-uuid"), "{reason}");
     }
 
     #[test]

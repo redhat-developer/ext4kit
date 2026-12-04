@@ -59,7 +59,7 @@ impl Ext4ImageBuilder {
                 return Ok((group_start + index as u64 + 1) as u32);
             }
         }
-        Err(anyhow::anyhow!("No free inodes available"))
+        Err(crate::error::Error::NoSpace.into())
     }
 
     /// Marks one physical block allocated and updates accounting; returns no value.
@@ -208,9 +208,7 @@ impl Ext4ImageBuilder {
                 }
             }
         }
-        Err(anyhow::anyhow!(
-            "no contiguous run of {blocks_needed} free blocks is available"
-        ))
+        Err(crate::error::Error::NoSpace.into())
     }
 
     /// Verifies that every block in `[start, start + len)` lies inside the
@@ -264,10 +262,7 @@ impl Ext4ImageBuilder {
 
         let free_blocks = self.superblock.s_free_blocks_count_lo;
         if free_blocks < total_needed {
-            return Err(anyhow::anyhow!(
-                "not enough free blocks: needed {total_needed}, available {}",
-                free_blocks
-            ));
+            return Err(crate::error::Error::NoSpace.into());
         }
         Ok(())
     }
@@ -286,10 +281,7 @@ impl Ext4ImageBuilder {
 
         let free_blocks = self.superblock.s_free_blocks_count_lo;
         if free_blocks < blocks_needed {
-            return Err(anyhow::anyhow!(
-                "not enough free blocks: needed {blocks_needed}, available {}",
-                free_blocks
-            ));
+            return Err(crate::error::Error::NoSpace.into());
         }
 
         let mut planned_runs = Vec::new();
@@ -336,9 +328,7 @@ impl Ext4ImageBuilder {
         }
 
         if blocks_needed > 0 {
-            return Err(anyhow::anyhow!(
-                "insufficient contiguous blocks to fulfill allocation"
-            ));
+            return Err(crate::error::Error::NoSpace.into());
         }
 
         Ok(planned_runs)

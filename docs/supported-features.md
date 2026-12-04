@@ -164,3 +164,6 @@ those made by `mke2fs`, are rejected. The image size is fixed. See
   OS. OCI import applies layer metadata, whiteouts (including opaque
   directories), and hard links; only linux/amd64 images and anonymous registry
   access are supported.
+- `create` writes the output image before importing, so an output path inside
+  an `--add` source is refused: the import would otherwise read the sparse
+  image back as payload and exhaust the new filesystem.

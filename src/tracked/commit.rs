@@ -455,12 +455,33 @@ fn insert_largest(largest: &mut Vec<(String, u64)>, path: &str, size: u64) {
 /// The run's streaming budget is exhausted. Always terminal: a caller that
 /// carries per-path failures forward must stop the run on this error
 /// instead of recording it as one more failed path.
-#[derive(Debug)]
-pub struct BudgetExceeded(String);
+///
+/// The largest contributors travel as data ([`BudgetExceeded::largest`]),
+/// so a wrapper can show them without parsing the display text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BudgetExceeded {
+    largest: Vec<(String, u64)>,
+}
+
+impl BudgetExceeded {
+    /// The five largest contributors, largest first, as `(path, bytes)`.
+    pub fn largest(&self) -> &[(String, u64)] {
+        &self.largest
+    }
+}
 
 impl std::fmt::Display for BudgetExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        let largest = self
+            .largest
+            .iter()
+            .map(|(path, size)| format!("{} ({size} bytes)", names::escape_display(path)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(
+            f,
+            "the run would stream more than its byte budget: {largest}"
+        )
     }
 }
 
@@ -482,15 +503,7 @@ impl Budget {
         if size > self.remaining {
             let mut largest = self.largest.clone();
             insert_largest(&mut largest, path, size);
-            let largest = largest
-                .iter()
-                .map(|(path, size)| format!("{} ({size} bytes)", names::escape_display(path)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(BudgetExceeded(format!(
-                "the run would stream more than its byte budget: {largest}"
-            ))
-            .into());
+            return Err(BudgetExceeded { largest }.into());
         }
         insert_largest(&mut self.largest, path, size);
         self.remaining -= size;
@@ -564,7 +577,7 @@ pub fn write_base_refs(
             Ok(true) => {
                 return Err(rollback(
                     anyhow::anyhow!(
-                        "label {} is in use in {}; pass --label to choose another",
+                        "label {} is in use in {}; choose another label",
                         options.label,
                         repo.root.display()
                     ),
@@ -1741,7 +1754,9 @@ pub fn stream_file(
     if matches!(route, ConversionRoute::Filter) {
         bail!("the filter route does not stream a mark");
     }
-    let inode = reader.read_inode_fresh(entry.ino).map_err(file_read)?;
+    let inode = reader
+        .read_inode_fresh(entry.ino)
+        .map_err(|error| file_read(error.into()))?;
     // Validate before writing anything: once `data <n>` is on the wire, a
     // file that is no longer a regular extents file would need the whole
     // frame padded just to keep the stream parseable.
@@ -2128,7 +2143,7 @@ pub fn hash_object_route(
 ) -> Result<std::result::Result<(String, bool), FilterRouteFailure>> {
     let inode = match reader.read_inode_fresh(entry.ino) {
         Ok(inode) => inode,
-        Err(error) => return Ok(Err(FilterRouteFailure::Image(error))),
+        Err(error) => return Ok(Err(FilterRouteFailure::Image(error.into()))),
     };
     if inode.file_type() != S_IFREG || inode.i_flags & EXT4_EXTENTS_FL == 0 {
         return Ok(Err(FilterRouteFailure::Image(anyhow::anyhow!(
@@ -2488,13 +2503,17 @@ mod tests {
         let mut budget = Budget::new(100);
         budget.reserve("a.bin", 60).unwrap();
         let error = budget.reserve("huge.bin", 90).unwrap_err();
-        assert!(
-            error.downcast_ref::<BudgetExceeded>().is_some(),
-            "{error:#}"
+        let exceeded = error
+            .downcast_ref::<BudgetExceeded>()
+            .expect("the budget error is typed");
+        // The path that tipped the run over is the largest contributor,
+        // available as data rather than only in the display text.
+        assert_eq!(
+            exceeded.largest().first(),
+            Some(&("huge.bin".to_owned(), 90))
         );
-        // The path that tipped the run over is named, but charges nothing
-        // and does not linger as a contributor.
         assert!(error.to_string().contains("huge.bin"), "{error:#}");
+        // The failed reservation charges nothing and does not linger.
         assert!(
             !budget.largest.iter().any(|(path, _)| path == "huge.bin"),
             "{:?}",
@@ -2503,6 +2522,18 @@ mod tests {
         let error = budget.reserve("b.bin", 50).unwrap_err();
         assert!(!error.to_string().contains("huge.bin"), "{error:#}");
         assert!(budget.reserve("c.bin", 40).is_ok());
+    }
+
+    #[test]
+    fn budget_errors_compare_and_clone() {
+        let mut budget = Budget::new(10);
+        let first = budget.reserve("a.bin", 20).unwrap_err();
+        let first = first.downcast::<BudgetExceeded>().unwrap();
+        let mut budget = Budget::new(10);
+        let second = budget.reserve("a.bin", 20).unwrap_err();
+        let second = second.downcast::<BudgetExceeded>().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.clone(), second);
     }
 
     /// A file-route entry for `a.txt` at `ino`.

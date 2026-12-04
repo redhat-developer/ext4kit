@@ -18,9 +18,10 @@ use super::{
     snapshot::{self, RepoOutcome, SnapshotOptions},
     unix_now,
 };
+use crate::error::{Error, Gate, LeftoverRef};
 use crate::ext4::reader::ImageReader;
 use crate::host::git::{self, Repo};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -131,7 +132,7 @@ pub(crate) fn prepare_tracking(
     output: &Path,
     flags: &TrackingFlags,
     reporter: &mut Reporter,
-) -> Result<(Option<TrackingPrepared>, Option<OldTracking>)> {
+) -> Result<(Option<TrackingPrepared>, Option<OldTracking>), Error> {
     let sidecar_path = Sidecar::path_for(output);
     let old_sidecar = if sidecar_path.exists() {
         Some(Sidecar::load(output)?)
@@ -162,7 +163,7 @@ pub(crate) fn prepare_tracking(
         && !flags.discard_unsnapshotted
         && !git::git_available()
     {
-        return Err(no_git_refusal(output));
+        return Err(no_git_refusal());
     }
 
     if !flags.track {
@@ -316,10 +317,10 @@ pub(crate) fn prepare_tracking(
                         .any(|record| same_repository(&record.root, &repo.root))
             });
         if handle.label_in_use(&label)? && !owned_by_old_sidecar {
-            bail!(
-                "label {label} is in use in {}; pass --label to choose another",
+            return Err(Error::TrackingRefused(format!(
+                "label {label} is in use in {}; choose another label",
                 handle.root.display()
-            );
+            )));
         }
     }
 
@@ -332,6 +333,36 @@ pub(crate) fn prepare_tracking(
         }),
         old_tracking,
     ))
+}
+
+/// Adds the old-image/sidecar context to a reader failure while keeping
+/// its classification: an [`Error::Io`] stays I/O, an unsupported or
+/// inconsistent image stays so, and only the context text is added.
+fn with_old_image_context(output: &Path, error: Error) -> Error {
+    let context = format!(
+        "cannot inspect the old image {} while the sidecar {} still records its \
+         tracked folders; stop the process using the image or restore it, or \
+         delete the sidecar if its tracking is no longer needed",
+        output.display(),
+        Sidecar::path_for(output).display()
+    );
+    match error {
+        Error::Io {
+            context: inner,
+            source,
+        } => Error::Io {
+            context: format!("{context}: {inner}"),
+            source,
+        },
+        Error::UnsupportedImage(message) => {
+            Error::UnsupportedImage(format!("{message} ({context})"))
+        }
+        Error::InconsistentImage(message) => {
+            Error::InconsistentImage(format!("{message} ({context})"))
+        }
+        Error::Internal(source) => Error::Internal(source.context(context)),
+        other => other,
+    }
 }
 
 /// The label an image gets when `--label` is absent: its file name
@@ -433,7 +464,7 @@ fn check_old_image_state(
     output: &Path,
     old_sidecar: Option<&Sidecar>,
     flags: &TrackingFlags,
-) -> Result<SidecarOwnership> {
+) -> Result<SidecarOwnership, Error> {
     let Some(sidecar) = old_sidecar else {
         return Ok(SidecarOwnership::Owned);
     };
@@ -442,35 +473,22 @@ fn check_old_image_state(
     if output.exists() {
         // A corrupt or busy image fails safe, but the raw reader error
         // never mentions the sidecar that is keeping the gate closed; a
-        // user with an unrecoverable image needs the manual way out.
-        let (reader, state) = ImageReader::open(output).with_context(|| {
-            format!(
-                "cannot inspect the old image {} while the sidecar {} still records \
-                 its tracked folders; stop the process using the image or restore it, \
-                 or delete the sidecar if its tracking is no longer needed",
-                output.display(),
-                Sidecar::path_for(output).display()
-            )
-        })?;
+        // user with an unrecoverable image needs the manual way out. The
+        // reader's classification is preserved: a busy or unreadable file
+        // must not be reported as corrupt metadata.
+        let (reader, state) =
+            ImageReader::open(output).map_err(|error| with_old_image_context(output, error))?;
         if state.mounted && !flags.replace_mounted {
             // A journal with unreplayed transactions needs the kernel to
             // replay it before any override can publish; naming the wrong
             // remedy would send the user through the pull to a second
             // refusal.
-            let remedy = if state.journal_empty {
-                "stop the VM before re-creating (if the VM is known to be dead, \
-                 pass --replace-mounted)"
+            let gate = if state.journal_empty {
+                Gate::FreezeLost
             } else {
-                "stop the VM before re-creating, or boot the image once so the \
-                 kernel replays its journal and shut it down cleanly; if the VM \
-                 is known to be dead, run e2fsck -f and pass --replace-mounted, \
-                 or pass --discard-unsnapshotted to discard the unsnapshotted \
-                 changes"
+                Gate::JournalNotEmpty
             };
-            bail!(
-                "the old image {} is mounted or was not cleanly unmounted; {remedy}",
-                output.display()
-            );
+            return Err(Error::Refused(gate));
         }
         // A sidecar whose UUID does not match the image describes another
         // image's tracking: refusing to re-create over it would block on
@@ -483,17 +501,11 @@ fn check_old_image_state(
                 expected: sidecar.image_uuid.clone(),
             });
         }
-        // --replace-mounted says the VM is dead, but it cannot replay a
-        // journal: the final snapshot would refuse after the --from pull,
-        // so refuse now instead of downloading gigabytes first.
+        // A crash override says the VM is dead, but it cannot replay a
+        // journal: the final snapshot would refuse after the network
+        // pull, so refuse now instead of downloading gigabytes first.
         if flags.replace_mounted && !state.journal_empty && !flags.discard_unsnapshotted {
-            bail!(
-                "the old image {} was not cleanly unmounted and its journal is not \
-                 empty; boot the image once so the kernel replays the journal and \
-                 shut it down cleanly, or run e2fsck -f once the VM is stopped; \
-                 pass --discard-unsnapshotted to discard the unsnapshotted changes",
-                output.display()
-            );
+            return Err(Error::Refused(Gate::JournalNotEmpty));
         }
         return Ok(SidecarOwnership::Owned);
     }
@@ -545,7 +557,7 @@ pub(crate) fn retire_old_tracking(
     old: Option<&OldTracking>,
     flags: &TrackingFlags,
     reporter: &mut Reporter,
-) -> Result<RetiredTracking> {
+) -> Result<RetiredTracking, Error> {
     let Some(old) = old else {
         return Ok(RetiredTracking::default());
     };
@@ -572,7 +584,7 @@ pub(crate) fn retire_old_tracking(
     }
     if !git::git_available() {
         if !flags.discard_unsnapshotted {
-            return Err(no_git_refusal(output));
+            return Err(no_git_refusal());
         }
         warn_refs_left_in_place(output, sidecar, reporter);
         announce_discard(output, reporter);
@@ -605,18 +617,15 @@ pub(crate) fn retire_old_tracking(
             // reported by the caller from the returned outcome: publication
             // is not atomic across repositories, so a later failure does
             // not undo an earlier publication.
-            let refused = outcome.failure();
+            let refused = outcome_failure_reason(&outcome);
             (Some(outcome), refused)
         }
-        Err(error) => (None, Some(error)),
+        Err(error) => (None, Some(error_reason(&error))),
     };
-    if let Some(error) = refused {
-        // The underlying error carries the remedy for a journal or freeze
-        // problem; a failed repository, an exhausted byte budget or a
-        // lock is not fixed by any ext4-specific advice, so the wrapper
-        // only names the escape. The snapshot verb's own flag advice is
-        // removed everywhere: create does not accept those flags.
-        let reason = snapshot::create_refusal_reason(&error);
+    if let Some(reason) = refused {
+        // The reason is neutral library text: it carries the remedy for a
+        // journal or freeze problem, while the CLI adds the flag that
+        // overrides the refusal.
         if !flags.discard_unsnapshotted {
             // Publication is not atomic across repositories: name the ones
             // that kept their final snapshot, so a refusal over one
@@ -644,13 +653,12 @@ pub(crate) fn retire_old_tracking(
                     published.join(", ")
                 )
             };
-            bail!(
+            return Err(Error::TrackingRefused(format!(
                 "cannot take a final snapshot of {} before re-creating it: {reason}. \
                  The old image and its sidecar stay in place{published}; retry once \
-                 the snapshot can publish, or pass --discard-unsnapshotted to discard \
-                 the unsnapshotted changes",
+                 the snapshot can publish, or discard the unsnapshotted changes",
                 output.display()
-            );
+            )));
         }
         // The discard override covers a failed publish, never a live image
         // or another image's sidecar. Between the pre-pull check and now
@@ -692,16 +700,62 @@ pub(crate) fn retire_old_tracking(
     })
 }
 
+/// The final snapshot's failure reason, with each fired gate's remedy
+/// appended next to the repository that fired it: [`Gate::Display`] states
+/// the fact only, so the guest-side advice has to be carried separately, and
+/// a remedy collected at the tail of the message would be detached from the
+/// repository it belongs to when more than one failed.
+///
+/// [`snapshot::SnapshotOutcome::failure`] aggregates the same facts without
+/// remedies for callers that only need the error, so the per-repository
+/// wording is repeated here rather than post-processed.
+fn outcome_failure_reason(outcome: &snapshot::SnapshotOutcome) -> Option<String> {
+    let problems: Vec<String> = outcome
+        .repos
+        .iter()
+        .filter_map(|report| match &report.outcome {
+            RepoOutcome::Failed(failure) => {
+                let mut problem = format!("{}: {failure}", report.root);
+                let remedies = failure.remedies();
+                if !remedies.is_empty() {
+                    problem.push_str("; ");
+                    problem.push_str(&remedies.join("; "));
+                }
+                Some(problem)
+            }
+            RepoOutcome::Concurrent => Some(format!(
+                "{}: head moved while the snapshot was being built",
+                report.root
+            )),
+            RepoOutcome::Published(_) | RepoOutcome::NoChanges | RepoOutcome::Planned(_) => None,
+        })
+        .collect();
+    if problems.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} of {} repositories did not snapshot: {}",
+        problems.len(),
+        outcome.repos.len(),
+        problems.join("; ")
+    ))
+}
+
+/// Why a run-level snapshot error happened, with a refused gate's remedy.
+fn error_reason(error: &Error) -> String {
+    let mut reason = error.chain();
+    if let Error::Refused(gate) = error {
+        reason.push_str("; ");
+        reason.push_str(gate.remedy());
+    }
+    reason
+}
+
 /// Why an owned sidecar cannot be retired on a machine without git: no
 /// final snapshot and no ref move are possible, so only an explicit
 /// discard can proceed.
-fn no_git_refusal(output: &Path) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{} has tracked folders, but git is not on PATH, so a final snapshot \
-         cannot be taken; put git on PATH, or pass --discard-unsnapshotted to \
-         discard the unsnapshotted changes",
-        output.display()
-    )
+fn no_git_refusal() -> Error {
+    Error::GitUnavailable
 }
 
 /// The final snapshot's switches: the `snapshot` verb's defaults, with the
@@ -790,6 +844,37 @@ fn remove_tracking_files(output: &Path, reporter: &mut Reporter) -> Result<()> {
     })
 }
 
+/// Deletes the base refs this run created, by SHA, and returns them as
+/// [`LeftoverRef`]s when a delete fails.
+///
+/// Deleting by SHA means a foreign ref that happens to carry the same
+/// name, or a ref that moved after this run wrote it, is never removed.
+/// Each failure is also warned through the reporter with git's reason.
+fn remove_created_base_refs(
+    repos: &[commit::RepoBase],
+    reference: &str,
+    reporter: &mut Reporter,
+) -> Vec<LeftoverRef> {
+    let mut leftover_refs = Vec::new();
+    for base in repos {
+        let owned = [(reference.to_owned(), base.base_commit.clone())];
+        if let Err(cleanup) = Repo::at(&base.root).delete_refs_exact(&owned) {
+            // The one failure that leaves state behind: report each ref,
+            // so a retry can delete it by SHA.
+            reporter.warn(Warning::PartialRefCleanup {
+                repo: base.root.clone(),
+                reason: format!("{reference} at {}: {cleanup:#}", base.base_commit),
+            });
+            leftover_refs.push(LeftoverRef {
+                repo: PathBuf::from(&base.root),
+                name: reference.to_owned(),
+                sha: base.base_commit.clone(),
+            });
+        }
+    }
+    leftover_refs
+}
+
 /// What [`finish_tracking`] wrote, for the API's create report.
 #[derive(Debug)]
 pub struct FinishedTracking {
@@ -813,18 +898,18 @@ pub struct FinishedRepo {
 /// Steps 6 and 7: the base refs (one commit per repository, parented on
 /// HEAD) and the sidecar.
 ///
-/// A failed ref write is rolled back by [`commit::write_base_refs`]. A
-/// sidecar write that fails after the refs exist removes those refs by
-/// SHA, so a foreign ref of the same name is never touched; an `Err`
-/// normally leaves nothing behind, and when that removal fails too the
-/// message names the refs that remain.
+/// A failed ref write is rolled back by [`commit::write_base_refs`] and
+/// reported as [`Error::TrackingFailed`] with no leftover refs. A sidecar
+/// write that fails after the refs exist removes those refs by SHA, so a
+/// foreign ref of the same name is never touched; when that removal fails
+/// too, the error's `leftover_refs` names exactly what remains.
 pub(crate) fn finish_tracking(
     output: &Path,
     uuid: [u8; 16],
     prepared: &TrackingPrepared,
     image_size_mib: usize,
     reporter: &mut Reporter,
-) -> Result<FinishedTracking> {
+) -> Result<FinishedTracking, Error> {
     let started = Instant::now();
     let options = BaseOptions {
         label: prepared.label.clone(),
@@ -838,7 +923,14 @@ pub(crate) fn finish_tracking(
     };
     // write_base_refs removes the refs it created before failing, so
     // there is nothing left to clean up here.
-    let outcome = commit::write_base_refs(output, &prepared.mappings, &options)?;
+    let outcome =
+        commit::write_base_refs(output, &prepared.mappings, &options).map_err(|source| {
+            Error::TrackingFailed {
+                leftover_refs: Vec::new(),
+                image_removed: false,
+                source,
+            }
+        })?;
     // Announcing the baseline waits for the sidecar: it is the sidecar
     // that publishes the refs, so a failed write must not leave the user
     // reading about a baseline that is then removed again.
@@ -888,30 +980,12 @@ pub(crate) fn finish_tracking(
         // atomic, and one that names the same ref twice, or another
         // repository's SHA, fails as a whole and deletes nothing.
         let reference = format!("refs/ext4kit/{}/base", prepared.label);
-        let mut leftovers = Vec::new();
-        for base in &outcome.repos {
-            let owned = [(reference.clone(), base.base_commit.clone())];
-            if let Err(cleanup) = Repo::at(&base.root).delete_refs_exact(&owned) {
-                // The one failure that leaves state behind: report each
-                // ref, so a retry can delete it by SHA.
-                reporter.warn(Warning::PartialRefCleanup {
-                    repo: base.root.clone(),
-                    reason: format!("{reference} at {}: {cleanup:#}", base.base_commit),
-                });
-                leftovers.push(format!(
-                    "{} ({reference} at {}, {cleanup:#})",
-                    base.root, base.base_commit
-                ));
-            }
-        }
-        let mut message = format!("{error:#}");
-        if !leftovers.is_empty() {
-            message.push_str(&format!(
-                "; the base refs this run created could not all be removed: {}",
-                leftovers.join("; ")
-            ));
-        }
-        return Err(anyhow::anyhow!(message));
+        let leftover_refs = remove_created_base_refs(&outcome.repos, &reference, reporter);
+        return Err(Error::TrackingFailed {
+            leftover_refs,
+            image_removed: false,
+            source: error,
+        });
     }
     Ok(FinishedTracking {
         sidecar_path: Sidecar::path_for(output),
@@ -1101,12 +1175,9 @@ mod tests {
             &TrackingFlags::default(),
             &mut Reporter::default(),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("mounted or was not cleanly unmounted"),
-            "{error}"
-        );
+        .unwrap_err();
+        assert!(matches!(error, Error::Refused(Gate::FreezeLost)), "{error}");
+        assert!(error.to_string().contains("mounted"), "{error}");
         // Discarding is not a way past the mounted gate.
         let discard = TrackingFlags {
             discard_unsnapshotted: true,
@@ -1272,6 +1343,61 @@ mod tests {
     }
 
     #[test]
+    fn each_remedy_stays_next_to_its_repository() {
+        fn report(root: &str, failure: snapshot::RepoFailure) -> snapshot::RepoReport {
+            snapshot::RepoReport {
+                root: root.to_owned(),
+                outcome: RepoOutcome::Failed(failure),
+                notes: Vec::new(),
+                phases: Default::default(),
+                gates: Vec::new(),
+                changed_paths: Vec::new(),
+                changes: Default::default(),
+                details: Default::default(),
+                unborn: false,
+            }
+        }
+        let outcome = snapshot::SnapshotOutcome {
+            repos: vec![
+                report(
+                    "/one",
+                    snapshot::RepoFailure::Refused {
+                        gates: vec![Gate::JournalNotEmpty],
+                        changed_paths: Vec::new(),
+                    },
+                ),
+                report(
+                    "/two",
+                    snapshot::RepoFailure::Refused {
+                        gates: vec![Gate::FreezeLost],
+                        changed_paths: Vec::new(),
+                    },
+                ),
+            ],
+            notes: Vec::new(),
+            gates: Vec::new(),
+            uuid_mismatch: None,
+            crash_recovered: false,
+            elapsed: Duration::ZERO,
+        };
+
+        let reason = outcome_failure_reason(&outcome).expect("two repositories failed");
+        assert!(
+            reason.starts_with("2 of 2 repositories did not snapshot"),
+            "{reason}"
+        );
+        // Each fact, then its own remedy, then the next repository.
+        let one = reason.find("/one").unwrap();
+        let journal = reason.find("the journal is not empty").unwrap();
+        let journal_remedy = reason.find(Gate::JournalNotEmpty.remedy()).unwrap();
+        let two = reason.find("/two").unwrap();
+        let freeze = reason.find("needs_recovery").unwrap();
+        let freeze_remedy = reason.find(Gate::FreezeLost.remedy()).unwrap();
+        assert!(one < journal && journal < journal_remedy && journal_remedy < two);
+        assert!(two < freeze && freeze < freeze_remedy);
+    }
+
+    #[test]
     fn a_failed_final_snapshot_refuses_retirement() {
         let Some((directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
             return;
@@ -1289,9 +1415,13 @@ mod tests {
             &TrackingFlags::default(),
             &mut Reporter::default(),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("--discard-unsnapshotted"), "{error}");
+        .unwrap_err();
+        assert!(matches!(error, Error::TrackingRefused(_)), "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains("discard the unsnapshotted changes"),
+            "{error}"
+        );
         // The wrapper names the repository's reason, not a journal remedy
         // that cannot fix an unmappable sidecar.
         assert!(error.contains("maps no paths"), "{error}");
@@ -1586,6 +1716,69 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_final_snapshot_keeps_the_gate_remedy() {
+        let reason = error_reason(&Error::Refused(Gate::JournalNotEmpty));
+        assert!(reason.contains("the journal is not empty"), "{reason}");
+        assert!(reason.contains("boot the image once"), "{reason}");
+        assert!(!reason.contains("--"), "{reason}");
+    }
+
+    #[test]
+    fn old_image_context_preserves_the_error_classification() {
+        let io_error = with_old_image_context(
+            Path::new("out.img"),
+            Error::Io {
+                context: "cannot open out.img".to_owned(),
+                source: std::io::Error::other("the file is busy"),
+            },
+        );
+        assert!(matches!(io_error, Error::Io { .. }), "{io_error:?}");
+        assert!(
+            io_error.chain().contains("the file is busy"),
+            "{io_error:?}"
+        );
+
+        let unsupported = with_old_image_context(
+            Path::new("out.img"),
+            Error::UnsupportedImage("not an ext4 image".to_owned()),
+        );
+        assert!(
+            matches!(unsupported, Error::UnsupportedImage(_)),
+            "{unsupported:?}"
+        );
+        assert!(unsupported.chain().contains(".ext4kit-tracked"));
+    }
+
+    #[test]
+    fn a_failed_cleanup_reports_each_leftover_ref() {
+        let Some((_directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        let reference = "refs/ext4kit/out/base";
+        let sha = head(&repo);
+        assert!(git(&repo, &["update-ref", reference, &sha]));
+
+        // A SHA the ref does not hold: the delete-by-SHA refuses and must
+        // leave the ref in place, so a retry can remove exactly that SHA.
+        let bogus = "0".repeat(40);
+        let root = normalize_host_path(&repo.root);
+        let repos = [commit::RepoBase {
+            root: root.clone(),
+            base_commit: bogus.clone(),
+        }];
+        let leftover = remove_created_base_refs(&repos, reference, &mut Reporter::default());
+        assert_eq!(
+            leftover,
+            vec![LeftoverRef {
+                repo: PathBuf::from(&root),
+                name: reference.to_owned(),
+                sha: bogus,
+            }]
+        );
+        assert_eq!(repo.rev_parse_optional(reference).unwrap(), Some(sha));
+    }
+
+    #[test]
     fn discarding_never_truncates_an_image_mounted_since_prepare() {
         let Some((directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
             return;
@@ -1615,12 +1808,8 @@ mod tests {
             },
             &mut Reporter::default(),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("mounted or was not cleanly unmounted"),
-            "{error}"
-        );
+        .unwrap_err();
+        assert!(matches!(error, Error::Refused(Gate::FreezeLost)), "{error}");
         assert!(Sidecar::path_for(&output).exists());
         assert!(!refs(&repo).contains("previous/"), "{}", refs(&repo));
     }

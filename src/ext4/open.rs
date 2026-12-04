@@ -2,8 +2,8 @@
 //! be edited in place.
 
 use super::{DiskData, Ext4ImageBuilder};
+use crate::error::Error;
 use crate::ext4::format::*;
-use anyhow::{Result, anyhow, bail};
 use memmap2::MmapOptions;
 use std::{collections::HashMap, fs::OpenOptions, path::Path};
 use zerocopy::FromBytes;
@@ -37,20 +37,35 @@ impl Ext4ImageBuilder {
     /// [`Ext4ImageBuilder::write_to_file`] with the same path, which is safe
     /// after any successful or failed operation because every builder
     /// operation validates before it commits.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref().to_owned();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
-            .map_err(|error| anyhow!("cannot open {}: {error}", path.display()))?;
-        let length = file.metadata()?.len();
+            .map_err(|source| Error::Io {
+                context: format!("cannot open {}", path.display()),
+                source,
+            })?;
+        let length = file
+            .metadata()
+            .map_err(|source| Error::Io {
+                context: format!("cannot inspect {}", path.display()),
+                source,
+            })?
+            .len();
         if length < 2 * 1024 {
-            bail!("{} is too small to be an ext4 image", path.display());
+            return Err(Error::UnsupportedImage(format!(
+                "{} is too small to be an ext4 image",
+                path.display()
+            )));
         }
         // The file keeps its length for the lifetime of the mapping, and all
         // access is mediated through the uniquely owned MmapMut.
-        let mapping = unsafe { MmapOptions::new().map_mut(&file)? };
+        let mapping = unsafe { MmapOptions::new().map_mut(&file) }.map_err(|source| Error::Io {
+            context: format!("cannot map {}", path.display()),
+            source,
+        })?;
         Self::load(DiskData::File { mapping, path })
     }
 
@@ -58,45 +73,63 @@ impl Ext4ImageBuilder {
     /// file needs only read access; the returned builder may still run
     /// mutating operations, but their effects stay in private memory and
     /// [`Ext4ImageBuilder::write_to_file`] refuses to save them.
-    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
-        let file = std::fs::File::open(path)
-            .map_err(|error| anyhow!("cannot open {}: {error}", path.display()))?;
-        if file.metadata()?.len() < 2 * 1024 {
-            bail!("{} is too small to be an ext4 image", path.display());
+        let file = std::fs::File::open(path).map_err(|source| Error::Io {
+            context: format!("cannot open {}", path.display()),
+            source,
+        })?;
+        let length = file
+            .metadata()
+            .map_err(|source| Error::Io {
+                context: format!("cannot inspect {}", path.display()),
+                source,
+            })?
+            .len();
+        if length < 2 * 1024 {
+            return Err(Error::UnsupportedImage(format!(
+                "{} is too small to be an ext4 image",
+                path.display()
+            )));
         }
         // A private mapping: pages written by the builder are copied, so the
         // file itself is never modified.
-        let mapping = unsafe { MmapOptions::new().map_copy(&file)? };
+        let mapping =
+            unsafe { MmapOptions::new().map_copy(&file) }.map_err(|source| Error::Io {
+                context: format!("cannot map {}", path.display()),
+                source,
+            })?;
         Self::load(DiskData::ReadOnly(mapping))
     }
 
     /// Loads an image written by ext4kit from memory; see
     /// [`Ext4ImageBuilder::open`].
-    pub fn from_image(data: Vec<u8>) -> Result<Self> {
+    pub fn from_image(data: Vec<u8>) -> Result<Self, Error> {
         Self::load(DiskData::Memory(data))
     }
 
     /// Reads and cross-checks the superblock, group descriptors, bitmaps and
     /// inode tables of `disk_data`.
-    fn load(disk_data: DiskData) -> Result<Self> {
+    fn load(disk_data: DiskData) -> Result<Self, Error> {
         let superblock = read_superblock(&disk_data)?;
         let (groups_number, inodes_per_group) = validate_geometry(&superblock)?;
         let blocks = superblock.s_blocks_count_lo as usize;
-        let image_bytes = blocks
-            .checked_mul(BLOCK_SIZE)
-            .ok_or_else(|| anyhow!("superblock block count overflows"))?;
+        let image_bytes = blocks.checked_mul(BLOCK_SIZE).ok_or_else(|| {
+            Error::InconsistentImage("superblock block count overflows".to_owned())
+        })?;
         if disk_data.len() < image_bytes {
-            bail!(
+            return Err(Error::InconsistentImage(format!(
                 "image is truncated: the superblock describes {image_bytes} bytes, but only {} are present",
                 disk_data.len()
-            );
+            )));
         }
 
         let descriptor_size = std::mem::size_of::<Ext4GroupDesc>();
         let group_descriptors: Vec<Ext4GroupDesc> = disk_data
             .get(BLOCK_SIZE..BLOCK_SIZE + groups_number * descriptor_size)
-            .ok_or_else(|| anyhow!("group descriptor table lies outside the image"))?
+            .ok_or_else(|| {
+                Error::InconsistentImage("group descriptor table lies outside the image".to_owned())
+            })?
             .chunks_exact(descriptor_size)
             .map(|bytes| Ext4GroupDesc::read_from_bytes(bytes).expect("chunks match the size"))
             .collect();
@@ -106,12 +139,16 @@ impl Ext4ImageBuilder {
         let (mut free_blocks_total, mut free_inodes_total) = (0usize, 0usize);
         for (index, descriptor) in group_descriptors.iter().enumerate() {
             if descriptor.bg_flags & (EXT4_BG_INODE_UNINIT | EXT4_BG_BLOCK_UNINIT) != 0 {
-                bail!("block group {index} has uninitialized metadata");
+                return Err(Error::UnsupportedImage(format!(
+                    "block group {index} has uninitialized metadata"
+                )));
             }
-            let metadata = |start: u32, count: usize, what: &str| -> Result<&[u8]> {
+            let metadata = |start: u32, count: usize, what: &str| -> Result<&[u8], Error> {
                 let start = start as usize;
                 if start == 0 || start + count > blocks {
-                    bail!("block group {index} {what} lies outside the filesystem");
+                    return Err(Error::InconsistentImage(format!(
+                        "block group {index} {what} lies outside the filesystem"
+                    )));
                 }
                 Ok(&disk_data[start * BLOCK_SIZE..(start + count) * BLOCK_SIZE])
             };
@@ -147,7 +184,9 @@ impl Ext4ImageBuilder {
                 || free_inodes != usize::from(descriptor.bg_free_inodes_count_lo)
                 || used_dirs != usize::from(descriptor.bg_used_dirs_count_lo)
             {
-                bail!("block group {index} counters do not match its bitmaps; run e2fsck -f");
+                return Err(Error::InconsistentImage(format!(
+                    "block group {index} counters do not match its bitmaps; run e2fsck -f"
+                )));
             }
             free_blocks_total += free_blocks;
             free_inodes_total += free_inodes;
@@ -165,7 +204,9 @@ impl Ext4ImageBuilder {
         if free_blocks_total != superblock.s_free_blocks_count_lo as usize
             || free_inodes_total != superblock.s_free_inodes_count as usize
         {
-            bail!("superblock free counts do not match the block groups; run e2fsck -f");
+            return Err(Error::InconsistentImage(
+                "superblock free counts do not match the block groups; run e2fsck -f".to_owned(),
+            ));
         }
 
         let builder = Self {
@@ -185,35 +226,45 @@ impl Ext4ImageBuilder {
 
     /// Refuses an image whose journal still holds unreplayed transactions.
     /// Called by [`Self::load`] after the inode tables are available.
-    fn check_journal_empty(&self) -> Result<()> {
+    fn check_journal_empty(&self) -> Result<(), Error> {
         if self.superblock.s_feature_compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL == 0 {
             return Ok(());
         }
         let journal_inum = self.superblock._s_journal_inum;
         if journal_inum == 0 || journal_inum > self.superblock.s_inodes_count {
-            bail!("has_journal is set but the journal inode number is invalid");
+            return Err(Error::InconsistentImage(
+                "has_journal is set but the journal inode number is invalid".to_owned(),
+            ));
         }
         let inode = self.inode(journal_inum);
         if inode.i_flags & EXT4_EXTENTS_FL == 0 {
-            bail!("journal inode {journal_inum} does not use extents");
+            return Err(Error::InconsistentImage(format!(
+                "journal inode {journal_inum} does not use extents"
+            )));
         }
         let block = self
             .get_inode_extents(inode)?
             .first()
             .map(|extent| extent.ee_start_lo)
-            .ok_or_else(|| anyhow!("journal inode {journal_inum} has no data block"))?;
+            .ok_or_else(|| {
+                Error::InconsistentImage(format!("journal inode {journal_inum} has no data block"))
+            })?;
         let offset = block as usize * BLOCK_SIZE;
         let jsb = self
             .disk_data
             .get(offset..offset + BLOCK_SIZE)
-            .ok_or_else(|| anyhow!("journal superblock lies outside the image"))?;
-        let journal = crate::ext4::reader::JournalSuperblock::parse(jsb)
-            .map_err(|error| anyhow!("journal inode {journal_inum}: {error}"))?;
+            .ok_or_else(|| {
+                Error::InconsistentImage("journal superblock lies outside the image".to_owned())
+            })?;
+        let journal = crate::ext4::reader::JournalSuperblock::parse(jsb).map_err(|error| {
+            Error::InconsistentImage(format!("journal inode {journal_inum}: {error:#}"))
+        })?;
         if !journal.is_empty() {
-            bail!(
+            return Err(Error::InconsistentImage(
                 "the image has unreplayed journal transactions; boot it once so the \
                  kernel replays them, or run e2fsck -f"
-            );
+                    .to_owned(),
+            ));
         }
         Ok(())
     }
@@ -221,13 +272,17 @@ impl Ext4ImageBuilder {
 
 /// Reads the primary superblock and rejects anything outside ext4kit's fixed
 /// format choices.
-fn read_superblock(data: &[u8]) -> Result<Ext4SuperBlock> {
+fn read_superblock(data: &[u8]) -> Result<Ext4SuperBlock, Error> {
     let bytes = data
         .get(1024..1024 + std::mem::size_of::<Ext4SuperBlock>())
-        .ok_or_else(|| anyhow!("image is too small to hold an ext4 superblock"))?;
+        .ok_or_else(|| {
+            Error::UnsupportedImage("image is too small to hold an ext4 superblock".to_owned())
+        })?;
     let superblock = Ext4SuperBlock::read_from_bytes(bytes).expect("slice matches the size");
     if superblock.s_magic != EXT4_SUPER_MAGIC {
-        bail!("not an ext4 image: bad superblock magic");
+        return Err(Error::UnsupportedImage(
+            "not an ext4 image: bad superblock magic".to_owned(),
+        ));
     }
     validate_layout(&superblock)?;
     let (compat, incompat, ro_compat) = (
@@ -242,28 +297,34 @@ fn read_superblock(data: &[u8]) -> Result<Ext4SuperBlock> {
         || (!has_journal && needs_recovery)
         || ro_compat & !OPTIONAL_RO_COMPAT != EXPECTED_RO_COMPAT
     {
-        bail!(
+        return Err(Error::UnsupportedImage(format!(
             "unsupported ext4 features (compat {compat:#x}, incompat {incompat:#x}, \
              ro_compat {ro_compat:#x}): only images created by ext4kit can be edited"
-        );
+        )));
     }
     let state = superblock.s_state;
     if state & EXT2_ERROR_FS != 0 {
-        bail!("filesystem has errors flagged; run e2fsck -f");
+        return Err(Error::InconsistentImage(
+            "filesystem has errors flagged; run e2fsck -f".to_owned(),
+        ));
     }
     // A journaled image keeps VALID_FS set while mounted, so the kernel marks
     // "mounted or crashed with replay pending" through needs_recovery
     // instead. But VALID_FS clear means "needs fsck" on every image,
     // journaled or not, so it is refused unconditionally.
     if needs_recovery || state & EXT2_VALID_FS == 0 || superblock._s_last_orphan != 0 {
-        bail!("filesystem is mounted or was not cleanly unmounted; run e2fsck -f");
+        return Err(Error::InconsistentImage(
+            "filesystem is mounted or was not cleanly unmounted; run e2fsck -f".to_owned(),
+        ));
     }
     // The dx hash is computed with signed chars; an image flagged for
     // unsigned hashing would get index entries the kernel cannot find.
     let flags_offset = 1024 + EXT4_SUPERBLOCK_FLAGS_OFFSET;
     let flags = u32::from_le_bytes(data[flags_offset..flags_offset + 4].try_into().unwrap());
     if flags & EXT2_FLAGS_UNSIGNED_HASH != 0 {
-        bail!("unsupported ext4 image: directory hashes use unsigned characters");
+        return Err(Error::UnsupportedImage(
+            "directory hashes use unsigned characters".to_owned(),
+        ));
     }
     Ok(superblock)
 }
@@ -271,7 +332,7 @@ fn read_superblock(data: &[u8]) -> Result<Ext4SuperBlock> {
 /// Validates the fixed layout choices shared by the strict builder open and
 /// the read-only image reader: 4 KiB blocks, 256-byte inodes, 32-byte group
 /// descriptors, no reserved GDT blocks.
-pub(crate) fn validate_layout(superblock: &Ext4SuperBlock) -> Result<()> {
+pub(crate) fn validate_layout(superblock: &Ext4SuperBlock) -> Result<(), Error> {
     if superblock.s_rev_level != 1
         || superblock.s_first_data_block != 0
         || superblock.s_log_block_size != 2
@@ -283,17 +344,18 @@ pub(crate) fn validate_layout(superblock: &Ext4SuperBlock) -> Result<()> {
         || !matches!(superblock._s_desc_size, 0 | 32)
         || superblock._s_reserved_gdt_blocks != 0
     {
-        bail!(
+        return Err(Error::UnsupportedImage(
             "unsupported ext4 layout: only images with 4 KiB blocks, 256-byte inodes, \
              32-byte group descriptors and no reserved GDT blocks are supported"
-        );
+                .to_owned(),
+        ));
     }
     Ok(())
 }
 
 /// Validates the block-group geometry and returns
 /// `(groups_number, inodes_per_group)`.
-pub(crate) fn validate_geometry(superblock: &Ext4SuperBlock) -> Result<(usize, usize)> {
+pub(crate) fn validate_geometry(superblock: &Ext4SuperBlock) -> Result<(usize, usize), Error> {
     let blocks = superblock.s_blocks_count_lo as usize;
     let groups_number = blocks.div_ceil(BLOCKS_PER_GROUP);
     let inodes_per_group = superblock.s_inodes_per_group as usize;
@@ -303,7 +365,9 @@ pub(crate) fn validate_geometry(superblock: &Ext4SuperBlock) -> Result<(usize, u
         || inodes_per_group > BLOCKS_PER_GROUP
         || superblock.s_inodes_count as usize != inodes_per_group * groups_number
     {
-        bail!("superblock has an inconsistent block or inode geometry");
+        return Err(Error::InconsistentImage(
+            "superblock has an inconsistent block or inode geometry".to_owned(),
+        ));
     }
     Ok((groups_number, inodes_per_group))
 }

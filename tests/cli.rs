@@ -606,3 +606,24 @@ fn rejects_colliding_additions() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("multiple additions target /data"));
 }
+
+#[test]
+fn rejects_an_output_inside_the_added_directory() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), "hi\n").unwrap();
+    // `create` truncates the output to a sparse image of its full size
+    // before the import walks the source; the walk would then copy that
+    // image into itself and ask for every block of the new filesystem.
+    let out = src.join("out.img");
+    let result = ext4kit(&["create", "--size", "64", "--add", &arg(&src), &arg(&out)]);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("inside the add source"), "{stderr}");
+    assert!(
+        !out.exists(),
+        "a rejected run must not leave an image behind"
+    );
+    assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "hi\n");
+}

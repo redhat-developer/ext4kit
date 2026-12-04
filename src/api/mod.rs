@@ -12,11 +12,15 @@
 //! [`Events`], [`Phase`] and [`Warning`] are defined in
 //! [`crate::tracked::events`], so the tracked layer that discovers the
 //! conditions can emit them; they are re-exported here as the public
-//! path a wrapper uses.
+//! path a wrapper uses. The error vocabulary lives in [`crate::error`] for
+//! the same reason: every layer below builds its refusals where they fire.
 
 pub mod create;
 
+pub use crate::error::{Error, Gate, LeftoverRef, UuidMismatch};
+pub use crate::tracked::commit::BudgetExceeded;
 pub use crate::tracked::events::{Events, Phase, Warning};
+pub use crate::tracked::snapshot::RepoFailure;
 pub use create::{
     BaseImage, CreateOptions, CreateReport, HostPath, ReplacePolicy, RepoBase, RetiredReport,
     TrackingOptions, TrackingReport, create,

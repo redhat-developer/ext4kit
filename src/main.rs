@@ -1,15 +1,18 @@
 use clap::{Args, Parser, Subcommand};
 use ext4kit::{
     api::{
-        self, BaseImage, CreateOptions, CreateReport, Events, HostPath, Phase, ReplacePolicy,
-        TrackingOptions, Warning,
+        self, BaseImage, CreateOptions, CreateReport, Error, Events, Gate, HostPath, Phase,
+        ReplacePolicy, TrackingOptions, Warning,
     },
     ext4::Ext4ImageBuilder,
     host::HostTree,
     tracked::{
         names,
         sidecar::Sidecar,
-        snapshot::{self, PlannedChanges, RepoChanges, RepoOutcome, RepoReport, SnapshotOptions},
+        snapshot::{
+            self, PlannedChanges, RepoChanges, RepoFailure, RepoOutcome, RepoReport,
+            SnapshotOptions,
+        },
         unix_now,
     },
     vfs::edit::{EntryAttributes, PathTest},
@@ -380,7 +383,7 @@ fn run_create(args: CreateArgs) -> anyhow::Result<()> {
             .add
             .iter()
             .map(|add| HostPath::parse(add))
-            .collect::<anyhow::Result<_>>()?,
+            .collect::<Result<_, Error>>()?,
         base: args.from.as_deref().map(BaseImage::parse).transpose()?,
         size_mib: args.size.map(|size| size as u64),
         host_owner: args.chown,
@@ -395,13 +398,108 @@ fn run_create(args: CreateArgs) -> anyhow::Result<()> {
         args.add.len(),
         args.output.display()
     );
-    let report = api::create(&args.output, &options)?;
+    let report = api::create(&args.output, &options)
+        .map_err(|error| anyhow::anyhow!(describe_create_error(&error)))?;
     println!(
         "Ext4 image successfully generated at: {}",
         args.output.display()
     );
     render_create_report(&report, args.verbose);
     Ok(())
+}
+
+/// Renders a create failure: the library's neutral text plus the flags
+/// only this verb accepts. Flag advice lives here, next to the flags, so
+/// the library's messages stay usable by any wrapper.
+fn describe_create_error(error: &Error) -> String {
+    match error {
+        Error::Refused(gate) => {
+            let flags = match gate {
+                Gate::FreezeLost => "; if the VM is known to be dead, pass --replace-mounted",
+                Gate::JournalNotEmpty => {
+                    ", or run e2fsck -f and pass --replace-mounted once the image is \
+                     repaired; pass --discard-unsnapshotted to discard the unsnapshotted \
+                     changes"
+                }
+                Gate::BeforePublish | Gate::Unstable => "",
+            };
+            format!(
+                "refusing to re-create over the old image: {gate}; {}{flags}",
+                gate.remedy()
+            )
+        }
+        Error::GitUnavailable => format!(
+            "{}; a final snapshot cannot be taken, so put git on PATH, or pass \
+             --discard-unsnapshotted to discard the unsnapshotted changes",
+            error.chain()
+        ),
+        Error::TrackingRefused(_) => format!(
+            "{} (the create flags that override a refusal are --label, --replace-mounted \
+             and --discard-unsnapshotted)",
+            error.chain()
+        ),
+        Error::TrackingFailed {
+            leftover_refs,
+            image_removed,
+            ..
+        } => {
+            let mut text = error.chain();
+            if !leftover_refs.is_empty() {
+                let refs = leftover_refs
+                    .iter()
+                    .map(|leftover| {
+                        format!(
+                            "{} ({} at {})",
+                            leftover.repo.display(),
+                            leftover.name,
+                            leftover.sha
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                text.push_str(&format!(
+                    "; the base refs this run created could not all be removed: {refs}"
+                ));
+            }
+            if *image_removed {
+                text.push_str("; the image just written was removed");
+            }
+            text
+        }
+        _ => error.chain(),
+    }
+}
+
+/// Renders a run-level snapshot failure: the library's neutral text plus
+/// the flags only the `snapshot` verb accepts.
+fn describe_snapshot_error(error: &Error) -> String {
+    match error {
+        Error::Refused(gate) => format!(
+            "{}; {}; pass --allow-unstable to publish anyway",
+            error.chain(),
+            gate.remedy()
+        ),
+        Error::UuidMismatch(_) => format!(
+            "{}; pass --ignore-uuid to snapshot it anyway",
+            error.chain()
+        ),
+        _ => error.chain(),
+    }
+}
+
+/// Renders one repository's failure: the neutral reason, each gate's
+/// remedy, and the override only the `snapshot` verb accepts.
+fn describe_repo_failure(failure: &RepoFailure) -> String {
+    let mut text = failure.to_string();
+    let remedies = failure.remedies();
+    if !remedies.is_empty() {
+        text.push_str("; ");
+        text.push_str(&remedies.join("; "));
+    }
+    if matches!(failure, RepoFailure::Refused { .. }) {
+        text.push_str("; pass --allow-unstable to publish anyway");
+    }
+    text
 }
 
 /// The CLI's view of a create: warnings are rendered as they arrive and
@@ -511,102 +609,110 @@ fn render_create_report(report: &CreateReport, verbose: bool) {
 
 /// Renders one library warning; the text and the flag advice live here,
 /// next to the flags they describe, not in the library.
-fn print_warning(warning: &Warning) {
+fn render_warning(warning: &Warning) -> String {
     match warning {
-        Warning::TrackingUnavailable { image, reason } => eprintln!(
+        Warning::TrackingUnavailable { image, reason } => format!(
             "warning: folder tracking is unavailable for {}: {reason}",
             image.display()
         ),
-        Warning::StaleReportNotRemoved { path, reason } => eprintln!(
+        Warning::StaleReportNotRemoved { path, reason } => format!(
             "warning: cannot remove the stale snapshot report {}: {reason}",
             path.display()
         ),
         Warning::SizeBelowEstimate {
             requested_mib,
             estimate_mib,
-        } => eprintln!(
+        } => format!(
             "warning: --size {requested_mib} is below the base image estimate of {estimate_mib} MiB"
         ),
         Warning::PartialRefCleanup { repo, reason } => {
-            eprintln!("warning: cannot remove the base refs in {repo}: {reason}");
+            format!("warning: cannot remove the base refs in {repo}: {reason}")
         }
+        Warning::ImageNotRemoved { image, reason } => format!(
+            "warning: tracking failed and {} could not be removed: {reason}",
+            image.display()
+        ),
         Warning::ForeignSidecar {
             image,
             recorded,
             found,
-        } => eprintln!(
+        } => format!(
             "warning: the sidecar of {} records image {recorded} but the image is \
              {found}; its refs are left alone",
             image.display()
         ),
-        Warning::GitNotOnPath { image } => eprintln!(
+        Warning::GitNotOnPath { image } => format!(
             "warning: git is not on PATH; folder tracking is disabled for {}",
             image.display()
         ),
-        Warning::OverlappingTargets { image } => eprintln!(
+        Warning::OverlappingTargets { image } => format!(
             "warning: overlapping --add targets: folder tracking disabled for {}",
             image.display()
         ),
-        Warning::OverlappingHostPaths { image } => eprintln!(
+        Warning::OverlappingHostPaths { image } => format!(
             "warning: overlapping --add host paths in one repository: folder tracking \
              disabled for {}",
             image.display()
         ),
-        Warning::MappingNotInRepository { source } => eprintln!(
+        Warning::MappingNotInRepository { source } => format!(
             "note: {} is not inside a git repository; this mapping is not tracked",
             source.display()
         ),
-        Warning::MappingOutsideRepository { source, repository } => eprintln!(
+        Warning::MappingOutsideRepository { source, repository } => format!(
             "note: cannot place {} under its repository {}; this mapping is not tracked",
             source.display(),
             repository.display()
         ),
-        Warning::DirtyAtCreate { repo } => eprintln!(
+        Warning::DirtyAtCreate { repo } => format!(
             "warning: uncommitted changes in {repo} are part of the baseline. \
              Commit or stash them before applying a snapshot: cherry-pick \
              refuses to overwrite local changes, and agent edits to files that \
              are untracked now need `git apply`. Commit first for the smoothest \
              review."
         ),
-        Warning::ArtifactDirectoryNotIgnored { directory, .. } => eprintln!(
+        Warning::ArtifactDirectoryNotIgnored { directory, .. } => format!(
             "note: {directory}/ is neither ignored nor tracked; it will appear \
              in every snapshot diff — consider adding it to .gitignore"
         ),
-        Warning::FinalSnapshotWithoutFreeze { image } => eprintln!(
+        Warning::FinalSnapshotWithoutFreeze { image } => format!(
             "warning: --replace-mounted: the final snapshot of {} ran without \
              a freeze guarantee; use it only for a VM that crashed, was \
              killed, or will never resume",
             image.display()
         ),
-        Warning::FinalSnapshotFailed { image, reason } => eprintln!(
+        Warning::FinalSnapshotFailed { image, reason } => format!(
             "warning: the final snapshot of {} did not publish in every repository: {reason}",
             image.display()
         ),
-        Warning::FinalSnapshotNotTaken { image, reason } => eprintln!(
+        Warning::FinalSnapshotNotTaken { image, reason } => format!(
             "warning: could not take a final snapshot of {}: {reason}",
             image.display()
         ),
-        Warning::DiscardingUnsnapshotted { image } => eprintln!(
+        Warning::DiscardingUnsnapshotted { image } => format!(
             "note: unsnapshotted changes in {} are being discarded",
             image.display()
         ),
-        Warning::RepositoryMissing { root, label } => eprintln!(
+        Warning::RepositoryMissing { root, label } => format!(
             "note: the repository {root} of {label} no longer exists; its previous \
              refs cannot be moved"
         ),
-        Warning::RefsLeftInPlace { image, label } => eprintln!(
+        Warning::RefsLeftInPlace { image, label } => format!(
             "warning: git is not on PATH; the previous tracking refs of {} were \
              left in place under refs/ext4kit/{label}/",
             image.display()
         ),
-        Warning::SparseFallback { path, reason } => eprintln!(
+        Warning::SparseFallback { path, reason } => format!(
             "warning: could not mark {} sparse ({reason}); creating it dense is slower",
             path.display()
         ),
         Warning::UnsupportedXattr { name } => {
-            eprintln!("warning: skipping unsupported xattr {name:?}");
+            format!("warning: skipping unsupported xattr {name:?}")
         }
     }
+}
+
+fn print_warning(warning: &Warning) {
+    eprintln!("{}", render_warning(warning));
 }
 
 /// Runs `ext4kit snapshot`: appends the image's state to the label's chain
@@ -650,7 +756,8 @@ fn run_snapshot(
         after_build: None,
         dry_run,
     };
-    let outcome = snapshot::snapshot(image, &options)?;
+    let outcome = snapshot::snapshot(image, &options)
+        .map_err(|error| anyhow::anyhow!(describe_snapshot_error(&error)))?;
     // The JSON report is for the wrapper, not the person reading the
     // terminal: a run that published has already done its work, so a
     // report that cannot be written is a warning, never a failed snapshot.
@@ -677,10 +784,16 @@ fn run_snapshot(
                 "concurrent: {} (head moved while the snapshot was built; nothing was published)",
                 report.root
             ),
-            RepoOutcome::Failed(reason) => eprintln!("failed: {}: {reason}", report.root),
+            RepoOutcome::Failed(failure) => {
+                eprintln!(
+                    "failed: {}: {}",
+                    report.root,
+                    describe_repo_failure(failure)
+                );
+            }
         }
     }
-    // An --allow-unstable run records the up-front gates here and in every
+    // An allow-unstable run records the up-front gates here and in every
     // commit message; the per-repository notes already carry the late ones.
     let gate_verb = if dry_run {
         "would proceed"
@@ -688,7 +801,10 @@ fn run_snapshot(
         "published"
     };
     for gate in &outcome.gates {
-        eprintln!("warning: {gate_verb} despite a failed gate: {gate}");
+        eprintln!(
+            "warning: {gate_verb} despite a failed gate: {gate}; {}",
+            gate.remedy()
+        );
     }
     for note in &outcome.notes {
         eprintln!("note: {note}");
@@ -987,6 +1103,7 @@ fn run_edit(image: &Path, action: EditAction) -> anyhow::Result<ExitCode> {
         }
         EditAction::Test { predicate, path } => {
             let result = Ext4ImageBuilder::open_read_only(image)
+                .map_err(anyhow::Error::from)
                 .and_then(|builder| builder.test_path(&path, predicate.path_test()));
             Ok(match result {
                 Ok(true) => ExitCode::SUCCESS,
@@ -1113,11 +1230,221 @@ fn parse_mode(value: &str) -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        COLLAPSE_MIN, Cli, Command, EditAction, PathTest, collapsed_lines, parse_mode, parse_owner,
-        summarize_paths,
+        COLLAPSE_MIN, Cli, Command, EditAction, PathTest, collapsed_lines, describe_repo_failure,
+        parse_mode, parse_owner, render_warning, summarize_paths,
     };
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
+    use ext4kit::api::{Error, Gate, RepoFailure, UuidMismatch, Warning};
     use std::path::PathBuf;
+
+    /// Every long flag the CLI accepts, nested subcommands included, so a
+    /// new flag is covered without editing the fixture.
+    fn cli_long_flags() -> Vec<String> {
+        fn collect(command: &clap::Command, flags: &mut Vec<String>) {
+            for argument in command.get_arguments() {
+                if let Some(long) = argument.get_long() {
+                    flags.push(format!("--{long}"));
+                }
+            }
+            for subcommand in command.get_subcommands() {
+                collect(subcommand, flags);
+            }
+        }
+        let mut flags = Vec::new();
+        collect(&Cli::command(), &mut flags);
+        flags
+    }
+
+    fn assert_names_no_flag(text: &str) {
+        for flag in cli_long_flags() {
+            assert!(!text.contains(&flag), "{text:?} names the CLI flag {flag}");
+        }
+    }
+
+    /// One fixture per [`Warning`] variant, so the flag-hygiene and rendering
+    /// tests cover every case the library can emit.
+    fn warning_fixtures() -> Vec<Warning> {
+        vec![
+            Warning::TrackingUnavailable {
+                image: PathBuf::from("out.img"),
+                reason: "the base ref is in use".to_owned(),
+            },
+            Warning::StaleReportNotRemoved {
+                path: PathBuf::from("out.img"),
+                reason: "the file is busy".to_owned(),
+            },
+            Warning::SizeBelowEstimate {
+                requested_mib: 16,
+                estimate_mib: 64,
+            },
+            Warning::PartialRefCleanup {
+                repo: "C:/src".to_owned(),
+                reason: "the ref moved".to_owned(),
+            },
+            Warning::ImageNotRemoved {
+                image: PathBuf::from("out.img"),
+                reason: "the file is busy".to_owned(),
+            },
+            Warning::ForeignSidecar {
+                image: PathBuf::from("out.img"),
+                recorded: "aa".to_owned(),
+                found: "bb".to_owned(),
+            },
+            Warning::GitNotOnPath {
+                image: PathBuf::from("out.img"),
+            },
+            Warning::OverlappingTargets {
+                image: PathBuf::from("out.img"),
+            },
+            Warning::OverlappingHostPaths {
+                image: PathBuf::from("out.img"),
+            },
+            Warning::MappingNotInRepository {
+                source: PathBuf::from("C:/plain"),
+            },
+            Warning::MappingOutsideRepository {
+                source: PathBuf::from("C:/plain"),
+                repository: PathBuf::from("C:/src"),
+            },
+            Warning::DirtyAtCreate {
+                repo: "C:/src".to_owned(),
+            },
+            Warning::ArtifactDirectoryNotIgnored {
+                repo: "C:/src".to_owned(),
+                directory: "node_modules".to_owned(),
+            },
+            Warning::FinalSnapshotWithoutFreeze {
+                image: PathBuf::from("out.img"),
+            },
+            Warning::FinalSnapshotFailed {
+                image: PathBuf::from("out.img"),
+                reason: "the repository is gone".to_owned(),
+            },
+            Warning::FinalSnapshotNotTaken {
+                image: PathBuf::from("out.img"),
+                reason: "the repository is gone".to_owned(),
+            },
+            Warning::DiscardingUnsnapshotted {
+                image: PathBuf::from("out.img"),
+            },
+            Warning::RepositoryMissing {
+                root: "C:/src".to_owned(),
+                label: "out".to_owned(),
+            },
+            Warning::RefsLeftInPlace {
+                image: PathBuf::from("out.img"),
+                label: "out".to_owned(),
+            },
+            Warning::SparseFallback {
+                path: PathBuf::from("out.img"),
+                reason: "the filesystem refused".to_owned(),
+            },
+            Warning::UnsupportedXattr {
+                name: "user.bad".to_owned(),
+            },
+        ]
+    }
+
+    #[test]
+    fn library_messages_name_no_cli_flag() {
+        for gate in [
+            Gate::FreezeLost,
+            Gate::JournalNotEmpty,
+            Gate::BeforePublish,
+            Gate::Unstable,
+        ] {
+            assert_names_no_flag(&gate.to_string());
+            assert_names_no_flag(gate.remedy());
+        }
+
+        let errors = [
+            Error::InvalidInput("malformed input".to_owned()),
+            Error::NotFound("the file is missing".to_owned()),
+            Error::NoSpace,
+            Error::Io {
+                context: "cannot open the image".to_owned(),
+                source: std::io::Error::other("denied"),
+            },
+            Error::UnsupportedImage("unsupported layout".to_owned()),
+            Error::InconsistentImage("counters disagree".to_owned()),
+            Error::Refused(Gate::JournalNotEmpty),
+            Error::UuidMismatch(UuidMismatch {
+                expected: "aa".to_owned(),
+                found: "bb".to_owned(),
+            }),
+            Error::TrackingRefused("the label is in use".to_owned()),
+            Error::TrackingFailed {
+                leftover_refs: Vec::new(),
+                image_removed: true,
+                source: anyhow::anyhow!("the sidecar could not be written"),
+            },
+            Error::GitUnavailable,
+            Error::Oci(anyhow::anyhow!("the pull failed")),
+            Error::Internal(anyhow::anyhow!("an internal failure")),
+        ];
+        for error in &errors {
+            assert_names_no_flag(&error.chain());
+        }
+
+        let warnings = warning_fixtures();
+        for warning in &warnings {
+            // A Warning carries no display text of its own: the library
+            // hands the CLI data, and the CLI renders it below. Checking
+            // the fields covers the values the library produces (paths,
+            // reasons) without treating the CLI's own flag advice as a
+            // violation.
+            assert_names_no_flag(&format!("{warning:?}"));
+        }
+    }
+
+    #[test]
+    fn cli_warning_rendering_covers_every_variant() {
+        // The CLI renderer is the one place a warning legitimately names a
+        // flag. Pin exactly which variants do, so a new one cannot leak an
+        // unintended flag and every variant is exercised.
+        fn expected_flags(warning: &Warning) -> &'static [&'static str] {
+            match warning {
+                Warning::SizeBelowEstimate { .. } => &["--size"],
+                Warning::FinalSnapshotWithoutFreeze { .. } => &["--replace-mounted"],
+                Warning::OverlappingTargets { .. } | Warning::OverlappingHostPaths { .. } => {
+                    &["--add"]
+                }
+                _ => &[],
+            }
+        }
+        let flags = cli_long_flags();
+        for warning in warning_fixtures() {
+            let rendered = render_warning(&warning);
+            assert!(!rendered.is_empty(), "{warning:?}");
+            let expected = expected_flags(&warning);
+            for flag in &flags {
+                assert_eq!(
+                    rendered.contains(flag.as_str()),
+                    expected.contains(&flag.as_str()),
+                    "{warning:?} rendered {rendered:?} for {flag}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_repo_failure_keeps_its_remedy_and_flag() {
+        let failure = RepoFailure::Refused {
+            gates: vec![Gate::Unstable],
+            changed_paths: vec!["/src/a.txt".to_owned()],
+        };
+        let text = describe_repo_failure(&failure);
+        assert!(
+            text.contains("paths changed while they were being read"),
+            "{text}"
+        );
+        assert!(text.contains(Gate::Unstable.remedy()), "{text}");
+        assert!(text.contains("--allow-unstable"), "{text}");
+        assert!(
+            !describe_repo_failure(&RepoFailure::Git("git failed".to_owned()))
+                .contains("--allow-unstable")
+        );
+    }
 
     #[test]
     fn planned_paths_are_escaped_for_the_terminal() {

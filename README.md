@@ -28,7 +28,12 @@ an absolute path in the image. Omit it to create `/source` in the filesystem
 root. Without `--size`, the image size is calculated automatically
 from the source tree, including ext4 metadata and free space. Directory
 discovery is streamed and file payloads are copied directly
-into a ext4 file-backed image.
+into an ext4 file-backed image.
+
+`--add` imports a directory as it is found on the host, and the output image
+is created before the import walks the source, so an output path inside an
+`--add` source is refused: the import would otherwise copy the sparse image
+into itself.
 
 Repeat `--add` to compose an image from several sources:
 
