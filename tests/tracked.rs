@@ -12,6 +12,7 @@ mod common;
 use common::{Image, arg, ext4kit};
 use ext4kit::ext4::format::{BLOCK_SIZE, EXT4_EXTENTS_FL};
 use ext4kit::ext4::reader::ImageReader;
+use ext4kit::tracked::{normalize_host_path, snapshot as snapshot_lib};
 use serde_json::Value;
 use std::{
     fs,
@@ -210,6 +211,25 @@ fn pending_refs(repo: &Path, label: &str) -> Vec<String> {
     .lines()
     .map(str::to_owned)
     .collect()
+}
+
+/// The `refs/ext4kit/<label>/head` SHA, or `None` before the first publish.
+fn head_sha(repo: &Path, label: &str) -> Option<String> {
+    let reference = format!("refs/ext4kit/{label}/head");
+    let output = git(repo, &["rev-parse", "--verify", "--quiet", &reference]);
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).unwrap().trim().to_owned())
+}
+
+/// Rewrites the sidecar in place, e.g. to simulate an object a `git gc`
+/// took away while the ref did too.
+fn rewrite_sidecar(image: &Path, mutate: impl FnOnce(&mut Value)) {
+    let mut value = sidecar(image);
+    mutate(&mut value);
+    let text = serde_json::to_string_pretty(&value).expect("the sidecar serializes");
+    fs::write(sidecar_path(image), text).expect("the sidecar is written");
 }
 
 /// Runs `ext4kit create --track --add REPO:/opt --add OTHER:/srv IMAGE`.
@@ -2002,6 +2022,17 @@ fn an_unborn_repository_gets_the_apply_footer_instead_of_cherry_pick() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let base = base_sha(&repo, "out");
+    // The base commit has no parent: `cherry-pick` has no HEAD to apply on.
+    assert!(
+        !git(
+            &repo,
+            &["rev-parse", "--verify", "--quiet", &format!("{base}^")]
+        )
+        .status
+        .success(),
+        "an unborn repository's base has no parent"
+    );
 
     let host = fixture.directory.path().join("a.txt");
     fs::write(&host, "a\n").unwrap();
@@ -2027,6 +2058,12 @@ fn an_unborn_repository_gets_the_apply_footer_instead_of_cherry_pick() {
 
     // The printed route applies the snapshot onto the empty working tree.
     let head = git_stdout(&repo, &["rev-parse", "refs/ext4kit/out/head"]);
+    assert_eq!(
+        git_stdout(&repo, &["rev-parse", &format!("{head}^")]),
+        base,
+        "the first snapshot parents on the unborn repository's base"
+    );
+    assert!(pending_refs(&repo, "out").is_empty());
     let diff = git(&repo, &["diff", "--binary", &format!("{head}~1"), &head]);
     assert!(diff.status.success());
     apply_diff(&repo, &diff.stdout);
@@ -2109,6 +2146,360 @@ fn a_repository_dirty_at_create_gets_the_plain_apply_footer() {
         fs::read_to_string(fixture.repo.join("c.txt")).unwrap(),
         "c\n"
     );
+}
+
+#[test]
+fn a_crashed_run_leaves_only_a_scratch_ref_that_the_next_run_sweeps() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    let base = base_sha(&fixture.repo, "out");
+
+    // A run killed after fast-import wrote the commit into its scratch ref
+    // but before the compare-and-swap: the ref exists, `head` does not.
+    let scratch = "refs/ext4kit/out/pending/4242-0f0f0f0f0f0f0f0f";
+    git_ok(&fixture.repo, &["update-ref", scratch, &base]);
+    assert_eq!(head_sha(&fixture.repo, "out"), None);
+    assert_eq!(pending_refs(&fixture.repo, "out"), vec![scratch.to_owned()]);
+
+    let host = fixture.directory.path().join("b.txt");
+    fs::write(&host, "b\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/b.txt"]);
+
+    // The next run owns every pending ref of the label: it sweeps the
+    // killed run's scratch ref and publishes its own commit.
+    snapshot_ok(&image, &[]);
+    let head = head_sha(&fixture.repo, "out").expect("the next run publishes");
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", &format!("{head}^")]),
+        base
+    );
+    assert_eq!(
+        git_stdout(&fixture.repo, &["show", &format!("{head}:b.txt")]),
+        "b"
+    );
+    assert!(
+        !head.is_empty() && head != base,
+        "the swept ref must not become head: {head}"
+    );
+    assert!(
+        pending_refs(&fixture.repo, "out").is_empty(),
+        "the killed run's scratch ref is swept and this run's removed"
+    );
+}
+
+#[test]
+fn a_head_moved_before_the_cas_is_concurrent_and_publishes_nothing() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    let base = base_sha(&fixture.repo, "out");
+
+    let host = fixture.directory.path().join("b.txt");
+    fs::write(&host, "b\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/b.txt"]);
+
+    // The wrapper's last-moment freeze check is also where another run of
+    // the same label can win the race. The CLI has no seam to place the
+    // mover between the build and the compare-and-swap, so the library is
+    // driven directly, on the same image and sidecar create wrote.
+    let repo = fixture.repo.clone();
+    let moved_to = base.clone();
+    let options = snapshot_lib::SnapshotOptions {
+        max_blob_bytes: 1 << 20,
+        max_total_bytes: 1 << 20,
+        unix_time: 1_700_000_000,
+        allow_unstable: false,
+        ignore_uuid: false,
+        crash_recovery_ok: false,
+        before_publish: Some(Box::new(move || {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["update-ref", "refs/ext4kit/out/head", &moved_to])
+                .status()
+                .expect("git runs");
+            assert!(status.success());
+            true
+        })),
+        after_build: None,
+        dry_run: false,
+    };
+    let outcome =
+        snapshot_lib::snapshot(&image, &options).expect("a race is reported, not an error");
+    assert_eq!(outcome.repos.len(), 1);
+    assert_eq!(
+        outcome.repos[0].outcome,
+        snapshot_lib::RepoOutcome::Concurrent
+    );
+    let failure = outcome
+        .failure()
+        .expect("a concurrent repository fails the run")
+        .to_string();
+    assert!(failure.contains("head moved"), "{failure}");
+
+    // The mover's value wins; this run wrote no ref of its own.
+    assert_eq!(
+        head_sha(&fixture.repo, "out"),
+        Some(base),
+        "the mover's value is untouched"
+    );
+    assert!(
+        pending_refs(&fixture.repo, "out").is_empty(),
+        "the losing run's scratch ref is removed"
+    );
+}
+
+#[test]
+fn a_failed_repository_keeps_the_other_published_and_its_rerun_is_no_changes() {
+    if !git_ready() {
+        return;
+    }
+    // Two repositories, one image: `create_tracked_against` maps the first
+    // under /opt and the second under /srv, both into label "out".
+    let first = fixture(&[("a.txt", "a\n")]);
+    let second = fixture(&[("b.txt", "b\n")]);
+    let image = first.image("out.img");
+    let output = create_tracked_against(&first.repo, &second.repo, &image);
+    assert!(output.status.success(), "{output:?}");
+    let first_root = normalize_host_path(&first.repo);
+    let second_root = normalize_host_path(&second.repo);
+    let first_base = base_sha(&first.repo, "out");
+
+    // Agent work in both mappings, so the first repository has something
+    // to publish.
+    let host = first.directory.path().join("new.txt");
+    fs::write(&host, "new\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/new.txt"]);
+    let other_host = first.directory.path().join("other.txt");
+    fs::write(&other_host, "other\n").unwrap();
+    edit_ok(&image, &["write", &arg(&other_host), "/srv/repo/other.txt"]);
+
+    // The second repository lost the object its base names: its snapshot
+    // fails before building, while the first one publishes.
+    git_ok(&second.repo, &["update-ref", "-d", "refs/ext4kit/out/base"]);
+    rewrite_sidecar(&image, |sidecar| {
+        for record in sidecar["repos"].as_array_mut().expect("repos is an array") {
+            if record["root"].as_str() == Some(second_root.as_str()) {
+                record["base_commit"] = Value::String("0".repeat(40));
+            }
+        }
+    });
+    let sidecar_before = fs::read(sidecar_path(&image)).unwrap();
+    let image_before = file_hash(&image);
+
+    let output = snapshot(&image, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("published ") && stdout.contains(&first_root),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(&second_root) && stderr.contains("no longer exists"),
+        "{stderr}"
+    );
+
+    // Publication is per repository: the first head exists, the second
+    // wrote nothing, and no run left a scratch ref behind.
+    let first_head = head_sha(&first.repo, "out").expect("the first repository published");
+    assert_eq!(
+        git_stdout(&first.repo, &["rev-parse", &format!("{first_head}^")]),
+        first_base
+    );
+    assert_eq!(head_sha(&second.repo, "out"), None);
+    assert!(pending_refs(&first.repo, "out").is_empty());
+    assert!(pending_refs(&second.repo, "out").is_empty());
+    assert_eq!(fs::read(sidecar_path(&image)).unwrap(), sidecar_before);
+    assert_eq!(file_hash(&image), image_before, "the image is only read");
+
+    // A re-run finds the first repository unchanged and still reports the
+    // second's failure, so the run stays non-zero but moves no ref.
+    let output = snapshot(&image, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("no changes in {first_root}")),
+        "{stdout}"
+    );
+    assert_eq!(head_sha(&first.repo, "out"), Some(first_head));
+    assert_eq!(head_sha(&second.repo, "out"), None);
+    assert!(pending_refs(&first.repo, "out").is_empty());
+}
+
+#[test]
+fn a_sha256_repository_snapshots_end_to_end() {
+    if !git_ready() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let repo = directory.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    // SHA-256 repositories need a git that knows the object format; older
+    // releases skip the test rather than fail on their missing feature.
+    if !git(&repo, &["init", "--quiet", "--object-format=sha256"])
+        .status
+        .success()
+    {
+        eprintln!("note: git cannot initialize a SHA-256 repository; skipping");
+        return;
+    }
+    for args in [
+        &["config", "user.email", "t@example.com"][..],
+        &["config", "user.name", "T"][..],
+        &["config", "commit.gpgsign", "false"][..],
+        &["config", "core.autocrlf", "false"][..],
+    ] {
+        git_ok(&repo, args);
+    }
+    fs::write(repo.join("keep.txt"), "k\n").unwrap();
+    git_ok(&repo, &["add", "-A"]);
+    git_ok(&repo, &["commit", "--quiet", "-m", "init"]);
+
+    let image = directory.path().join("out.img");
+    create_ok(&repo, &[], &image);
+    let base = base_sha(&repo, "out");
+    assert_eq!(base.len(), 64, "a SHA-256 object id is 64 hex digits");
+
+    let host = directory.path().join("a.txt");
+    fs::write(&host, "a\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/a.txt"]);
+    snapshot_ok(&image, &[]);
+
+    let head = head_sha(&repo, "out").expect("the SHA-256 repository publishes");
+    assert_eq!(head.len(), 64, "the published commit id is 64 hex digits");
+    assert_eq!(git_stdout(&repo, &["rev-parse", &format!("{head}^")]), base);
+    assert_eq!(git_stdout(&repo, &["show", &format!("{head}:a.txt")]), "a");
+    assert!(pending_refs(&repo, "out").is_empty());
+}
+
+#[test]
+fn a_root_mapping_round_trip_reproduces_the_image_state() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[
+        ("a.txt", "a\n"),
+        ("gone.txt", "gone\n"),
+        ("sub/one.txt", "one\n"),
+        ("sub/two.txt", "two\n"),
+    ]);
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    let base = base_sha(&fixture.repo, "out");
+
+    // The agent's work: modify a file, add a binary and a nested directory,
+    // delete a file and a file inside a kept directory. A root mapping
+    // rewrites the whole tree, so deletions matter as much as additions.
+    let host = fixture.directory.path().join("host.txt");
+    fs::write(&host, "changed\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/a.txt"]);
+    let binary: &[u8] = &[0, 1, 2, 0xff, b'\n'];
+    fs::write(&host, binary).unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/added.dat"]);
+    edit_ok(&image, &["mkdir", "-p", "/opt/repo/new/deep"]);
+    fs::write(&host, "deep\n").unwrap();
+    edit_ok(
+        &image,
+        &["write", &arg(&host), "/opt/repo/new/deep/file.txt"],
+    );
+    edit_ok(&image, &["rm", "/opt/repo/gone.txt"]);
+    edit_ok(&image, &["rm", "/opt/repo/sub/two.txt"]);
+
+    snapshot_ok(&image, &[]);
+    let head = head_sha(&fixture.repo, "out").expect("the root mapping publishes");
+    let mut changed = diff_names(&fixture.repo, &base, &head);
+    changed.sort();
+    assert_eq!(
+        changed,
+        vec![
+            "A\tadded.dat".to_owned(),
+            "A\tnew/deep/file.txt".to_owned(),
+            "D\tgone.txt".to_owned(),
+            "D\tsub/two.txt".to_owned(),
+            "M\ta.txt".to_owned(),
+        ]
+    );
+
+    // `cherry-pick` onto the clean HEAD (whose tree is the base) reproduces
+    // exactly the snapshot's tree: modifications, binary additions,
+    // deletions and the nested directory.
+    git_ok(&fixture.repo, &["cherry-pick", &head]);
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", "HEAD^{tree}"]),
+        git_stdout(&fixture.repo, &["rev-parse", &format!("{head}^{{tree}}")]),
+        "the applied commit holds the image's tree"
+    );
+    assert_eq!(
+        git_stdout(&fixture.repo, &["status", "--porcelain"]),
+        "",
+        "the working tree matches the applied commit"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("a.txt")).unwrap(),
+        "changed\n"
+    );
+    assert_eq!(fs::read(fixture.repo.join("added.dat")).unwrap(), binary);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("new/deep/file.txt")).unwrap(),
+        "deep\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("sub/one.txt")).unwrap(),
+        "one\n"
+    );
+    assert!(!fixture.repo.join("gone.txt").exists());
+    assert!(!fixture.repo.join("sub/two.txt").exists());
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+}
+
+#[test]
+fn a_snapshot_after_git_gc_reuses_the_base_objects() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("keep.txt", "keep\n")]);
+    let image = fixture.image("out.img");
+    create_ok(&fixture.repo, &[], &image);
+    let base = base_sha(&fixture.repo, "out");
+
+    // Pack and prune everything the refs hold: the base stays reachable
+    // only because create wrote a ref for it.
+    git_ok(&fixture.repo, &["gc", "--prune=now", "--quiet"]);
+    git_ok(&fixture.repo, &["fsck", "--no-dangling"]);
+    assert_eq!(
+        base_sha(&fixture.repo, "out"),
+        base,
+        "the base ref survives the gc"
+    );
+
+    let host = fixture.directory.path().join("added.txt");
+    fs::write(&host, "added\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/added.txt"]);
+    snapshot_ok(&image, &[]);
+    let head = head_sha(&fixture.repo, "out").expect("a snapshot after the gc publishes");
+
+    // An unchanged file keeps the base's blob: the pack is shared, not
+    // duplicated per snapshot.
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", &format!("{base}:keep.txt")]),
+        git_stdout(&fixture.repo, &["rev-parse", &format!("{head}:keep.txt")]),
+        "the unchanged blob is deduplicated"
+    );
+
+    // The packed repository still compares trees: an unchanged image is
+    // still no changes, and head does not move.
+    let stdout = snapshot_ok(&image, &[]);
+    assert!(stdout.contains("no changes in"), "{stdout}");
+    assert_eq!(head_sha(&fixture.repo, "out"), Some(head));
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
 }
 
 #[test]
