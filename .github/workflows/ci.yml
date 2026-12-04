@@ -26,6 +26,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets
+      - run: bash scripts/check-library-silence.sh
 
   test:
     name: test (${{ matrix.os }})
@@ -36,6 +37,10 @@ jobs:
         # e2fsck, which the Windows runners lack.
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # The git-backed unit tests skip silently without git; CI must fail
+      # instead of reporting a green run that tested nothing.
+      EXT4KIT_REQUIRE_GIT: "1"
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install --profile minimal --no-self-update

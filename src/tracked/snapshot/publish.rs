@@ -993,7 +993,6 @@ mod tests {
             if std::env::var_os("EXT4KIT_REQUIRE_GIT").is_some() {
                 panic!("EXT4KIT_REQUIRE_GIT is set but git was not found");
             }
-            eprintln!("note: git not found; skipping git-backed unit tests");
             return None;
         }
         let repo = Repo::at(directory.to_owned());
@@ -1078,7 +1077,6 @@ mod tests {
             if std::env::var_os("EXT4KIT_REQUIRE_GIT").is_some() {
                 panic!("EXT4KIT_REQUIRE_GIT is set but git was not found");
             }
-            eprintln!("note: git not found; skipping git-backed unit tests");
             return;
         }
         let succeeds = |args: &[&str]| {
