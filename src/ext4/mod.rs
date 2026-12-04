@@ -44,6 +44,21 @@ pub struct Ext4ImageBuilder {
     /// UID and GID forced onto every entry imported from the host, like
     /// `COPY --chown`; `None` keeps the ownership read from the host.
     pub(crate) host_owner: Option<(u32, u32)>,
+    /// Fallbacks and skips the builder took, for the caller's report. The
+    /// builder never writes them to the terminal itself.
+    warnings: Vec<BuilderWarning>,
+}
+
+/// Something the builder skipped or fell back on, which the caller should
+/// tell its user about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuilderWarning {
+    /// The image file could not be marked sparse, so it is written dense:
+    /// correct, but slower and larger on disk.
+    SparseFallback { path: PathBuf, reason: String },
+    /// A file's extended attribute was skipped because its name cannot be
+    /// represented in the image.
+    UnsupportedXattr { name: String },
 }
 
 /// Mutable image bytes backed either by memory (primarily tests and library
@@ -126,6 +141,18 @@ fn mark_file_sparse(file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The warning a failed sparse mark leaves for the caller.
+#[cfg(windows)]
+fn sparse_warnings(file: &std::fs::File, path: &Path) -> Vec<BuilderWarning> {
+    match mark_file_sparse(file) {
+        Ok(()) => Vec::new(),
+        Err(error) => vec![BuilderWarning::SparseFallback {
+            path: path.to_owned(),
+            reason: error.to_string(),
+        }],
+    }
+}
+
 /// Returns the bytes `path` occupies on disk, which for a sparse or
 /// compressed file is less than its length; `None` when the file does not
 /// exist or the query fails.
@@ -206,7 +233,12 @@ impl Ext4ImageBuilder {
         let geometry = Self::plan_geometry(image_size_bytes / BLOCK_SIZE).unwrap_or_else(|err| {
             panic!("cannot lay out an image of {image_size_bytes} bytes: {err}")
         });
-        Self::new_with_storage_impl(geometry, DiskData::Memory(vec![0; image_size_bytes]), false)
+        Self::new_with_storage_impl(
+            geometry,
+            DiskData::Memory(vec![0; image_size_bytes]),
+            false,
+            Vec::new(),
+        )
     }
 
     /// Creates an image directly in `output_path`. The mapping is file-backed,
@@ -224,6 +256,16 @@ impl Ext4ImageBuilder {
         output_path: impl AsRef<Path>,
     ) -> std::io::Result<Self> {
         Self::new_file_with_journal(size_mb, output_path, false)
+    }
+
+    /// Records a fallback or skip for the caller's report.
+    pub(crate) fn push_warning(&mut self, warning: BuilderWarning) {
+        self.warnings.push(warning);
+    }
+
+    /// Takes the warnings accumulated so far, leaving none behind.
+    pub fn take_warnings(&mut self) -> Vec<BuilderWarning> {
+        std::mem::take(&mut self.warnings)
     }
 
     fn new_file_with_journal(
@@ -263,12 +305,9 @@ impl Ext4ImageBuilder {
         // On a filesystem without sparse support the image is
         // created dense instead, which is correct but slow.
         #[cfg(windows)]
-        if let Err(err) = mark_file_sparse(&file) {
-            eprintln!(
-                "warning: could not mark {} sparse ({err}); creating it dense is slower",
-                path.display()
-            );
-        }
+        let warnings = sparse_warnings(&file, &path);
+        #[cfg(not(windows))]
+        let warnings = Vec::new();
         file.set_len(image_size_bytes as u64)?;
         // the file remains at its fixed length for the lifetime of the
         // mapping, and all access is mediated through the uniquely owned MmapMut.
@@ -277,17 +316,19 @@ impl Ext4ImageBuilder {
             geometry,
             DiskData::File { mapping, path },
             journal,
+            warnings,
         ))
     }
 
     fn new_with_storage(geometry: PlannedGeometry, disk_data: DiskData) -> Self {
-        Self::new_with_storage_impl(geometry, disk_data, true)
+        Self::new_with_storage_impl(geometry, disk_data, true, Vec::new())
     }
 
     fn new_with_storage_impl(
         geometry: PlannedGeometry,
         disk_data: DiskData,
         journal: bool,
+        warnings: Vec<BuilderWarning>,
     ) -> Self {
         if BYTES_PER_INODE_RATIO < BLOCK_SIZE {
             panic!("BYTES_PER_INODE_RATIO must be greater than or equal to BLOCK_SIZE");
@@ -380,6 +421,7 @@ impl Ext4ImageBuilder {
             next_inode_hints: vec![0; block_groups_number],
             directory_caches: HashMap::new(),
             host_owner: None,
+            warnings,
         };
 
         builder.init_layout();

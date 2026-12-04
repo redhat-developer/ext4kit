@@ -177,6 +177,7 @@ impl Ext4ImageBuilder {
             next_inode_hints: vec![0; groups_number],
             directory_caches: HashMap::new(),
             host_owner: None,
+            warnings: Vec::new(),
         };
         builder.check_journal_empty()?;
         Ok(builder)

@@ -6,7 +6,7 @@
 //! filesystem UUID, the refs of each tracked repository and any warning —
 //! instead of leaving it in the printed report or the sidecar.
 
-use super::{TrackedRefs, Warning};
+use super::{Events, Phase, TrackedRefs, Warning};
 use crate::{
     ext4::Ext4ImageBuilder,
     ext4::format::EXT4_ROOT_INO,
@@ -21,6 +21,7 @@ use crate::{
             FinishedTracking, TrackedSource, TrackingFlags, TrackingPrepared, finish_tracking,
             prepare_tracking, retire_old_tracking,
         },
+        events::Reporter,
         sidecar,
     },
 };
@@ -29,7 +30,22 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
+
+impl From<crate::ext4::BuilderWarning> for Warning {
+    fn from(warning: crate::ext4::BuilderWarning) -> Self {
+        match warning {
+            crate::ext4::BuilderWarning::SparseFallback { path, reason } => {
+                Self::SparseFallback { path, reason }
+            }
+            crate::ext4::BuilderWarning::UnsupportedXattr { name } => {
+                Self::UnsupportedXattr { name }
+            }
+        }
+    }
+}
 
 /// A host file or directory copied into the image, and the destination
 /// directory inside the image its basename lands in
@@ -190,6 +206,9 @@ pub struct CreateOptions {
     pub tracking: Option<TrackingOptions>,
     /// How to treat an existing image at the output path.
     pub replace: ReplacePolicy,
+    /// Progress and warnings as the run happens, or `None` to only collect
+    /// them in [`CreateReport::warnings`].
+    pub events: Option<Arc<dyn Events>>,
 }
 
 /// Folder tracking at create time.
@@ -219,8 +238,6 @@ pub struct TrackingOptions {
     /// wrapper that creates each image fresh under a unique label, as
     /// sluice does, never sees it.
     pub allow_untracked: bool,
-    /// Print phase timings. Temporary: the events interface replaces it.
-    pub verbose: bool,
 }
 
 /// How a create treats the image already at the output path.
@@ -268,6 +285,11 @@ pub struct TrackingReport {
     pub sidecar_path: PathBuf,
     /// One entry per tracked repository, in mapping order.
     pub repos: Vec<RepoBase>,
+    /// Human-readable notes the baseline recorded: incompatible names,
+    /// nested repositories, paths carried forward from HEAD.
+    pub notes: Vec<String>,
+    /// How long writing the base refs and the sidecar took.
+    pub elapsed: Duration,
 }
 
 /// One repository's baseline.
@@ -286,6 +308,8 @@ pub struct RepoBase {
 /// What retiring an existing tracked image did.
 #[derive(Debug)]
 pub struct RetiredReport {
+    /// The old image's tracking label.
+    pub label: String,
     /// The final snapshot of the old image, when one ran. It may have
     /// failed in some repositories; the caller can inspect its outcomes.
     ///
@@ -311,6 +335,7 @@ pub struct RetiredReport {
 /// runtime's async context: an async caller should run it on a blocking
 /// worker (`spawn_blocking`) or a plain thread.
 pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
+    let mut reporter = Reporter::new(options.events.clone());
     // The size check runs before the host paths are touched: a requested
     // size the builder would reject is answered without inspecting a
     // source, as the CLI always did.
@@ -339,7 +364,6 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
         include_ignored: tracking.is_some_and(|tracking| tracking.include_ignored),
         replace_mounted: options.replace.replace_mounted,
         discard_unsnapshotted: options.replace.discard_unsnapshotted,
-        verbose: tracking.is_some_and(|tracking| tracking.verbose),
     };
     // The tracking checks (overlap, discovery, dirty, label) all run
     // before Ext4ImageBuilder::new_file truncates the output, so a refusal
@@ -352,7 +376,8 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
             is_dir: addition.is_dir,
         })
         .collect();
-    let (prepared, old_tracking) = prepare_tracking(&sources, output, &tracking_flags)?;
+    let (prepared, old_tracking) =
+        prepare_tracking(&sources, output, &tracking_flags, &mut reporter)?;
     // The runtime only drives engine and registry I/O; image import itself
     // runs on this thread and blocks on it.
     let base = match &options.base {
@@ -379,15 +404,15 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
             output,
             old_tracking.as_ref(),
             &tracking_flags,
+            &mut reporter,
         )?)
     } else {
         None
     };
-    let mut warnings = Vec::new();
     let (image_size_mb, host_trees) = match requested_size {
         Some(size) => {
             if let Some(estimate) = base_size.filter(|&estimate| estimate > size) {
-                warnings.push(Warning::SizeBelowEstimate {
+                reporter.warn(Warning::SizeBelowEstimate {
                     requested_mib: size as u64,
                     estimate_mib: estimate as u64,
                 });
@@ -395,6 +420,7 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
             (size, None)
         }
         None => {
+            reporter.phase(Phase::Scanning);
             let trees: Vec<HostTree> = additions
                 .iter()
                 .map(|addition| HostTree::scan(&addition.source))
@@ -407,15 +433,14 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
             (size, Some(trees))
         }
     };
-    println!(
-        "Creating {image_size_mb}MiB ext4 filesystem image from {} addition(s)...",
-        additions.len()
-    );
     let mut builder = if options.no_journal {
         Ext4ImageBuilder::new_file_without_journal(image_size_mb, output)?
     } else {
         Ext4ImageBuilder::new_file(image_size_mb, output)?
     };
+    // Creating a file-backed image can fall back to a dense file; report
+    // that now, not after the whole import.
+    flush_builder_warnings(&mut builder, &mut reporter);
 
     builder.create_root_dir()?;
     builder.create_lost_and_found()?;
@@ -423,31 +448,40 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
     builder.set_host_owner(options.host_owner);
 
     if let Some((runtime, source)) = &base {
+        reporter.phase(Phase::Pulling);
         match source {
-            ImageSource::Local(image) => {
-                println!("Importing local {} image...", image.engine());
-                image.import(&mut builder, runtime.handle())?;
-            }
-            ImageSource::Remote(image) => {
-                println!("Importing OCI image...");
-                image.import(&mut builder, runtime.handle())?;
-            }
+            ImageSource::Local(image) => image.import(&mut builder, runtime.handle())?,
+            ImageSource::Remote(image) => image.import(&mut builder, runtime.handle())?,
         }
+        // Skipped xattrs surface while the layers are applied.
+        flush_builder_warnings(&mut builder, &mut reporter);
     }
 
     // Import a directory before anything that needs it as a destination.  This
     // lets `--add b:/a` provide `/a/b` for a later `--add c:/a/b`.
     let mut import_order: Vec<_> = (0..additions.len()).collect();
     import_order.sort_by_key(|&index| additions[index].target().matches('/').count());
-    for index in import_order {
+    let total = additions.len() as u64;
+    for (done, index) in import_order.into_iter().enumerate() {
+        reporter.phase(Phase::Importing {
+            done: done as u64,
+            total,
+        });
         let tree = host_trees.as_ref().map(|trees| &trees[index]);
         import_addition(&mut builder, &additions[index], tree)?;
+    }
+    if total > 0 {
+        reporter.phase(Phase::Importing { done: total, total });
     }
 
     // Applied last so a root entry in a --from layer cannot override it.
     if let Some((uid, gid)) = options.root_owner {
         builder.set_inode_owner(EXT4_ROOT_INO, uid, gid)?;
     }
+
+    // Covers anything the host import ever reports; taking an empty list is
+    // free.
+    flush_builder_warnings(&mut builder, &mut reporter);
 
     let fs_uuid = builder.superblock.s_uuid;
     builder.write_to_file(
@@ -456,21 +490,22 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
             .ok_or_else(|| anyhow!("output path is not valid UTF-8: {}", output.display()))?,
     )?;
 
-    println!("Ext4 image successfully generated at: {}", output.display());
     // A file-backed builder holds the file mapping, which keeps the image
     // from being removed on Windows; release it before tracking can fail.
     drop(builder);
 
     let tracking = match prepared {
-        Some(prepared) => finish_or_warn(
-            output,
-            fs_uuid,
-            &prepared,
-            image_size_mb,
-            &tracking_flags,
-            tracking,
-            &mut warnings,
-        )?,
+        Some(prepared) => {
+            reporter.phase(Phase::Publishing);
+            finish_or_warn(
+                output,
+                fs_uuid,
+                &prepared,
+                image_size_mb,
+                tracking,
+                &mut reporter,
+            )?
+        }
         None => None,
     };
     Ok(CreateReport {
@@ -478,11 +513,21 @@ pub fn create(output: &Path, options: &CreateOptions) -> Result<CreateReport> {
         fs_uuid,
         tracking,
         retired: retired.map(|retired| RetiredReport {
+            label: retired.label,
             snapshot: retired.snapshot,
             previous: retired.previous,
         }),
-        warnings,
+        warnings: reporter.into_warnings(),
     })
+}
+
+/// Moves the builder's buffered warnings into the reporter, so a live
+/// listener sees them at the stage they happened rather than all at the
+/// end.
+fn flush_builder_warnings(builder: &mut Ext4ImageBuilder, reporter: &mut Reporter) {
+    for warning in builder.take_warnings() {
+        reporter.warn(warning.into());
+    }
 }
 
 /// Writes the base refs and the sidecar, and decides what a failure means.
@@ -494,15 +539,14 @@ fn finish_or_warn(
     fs_uuid: [u8; 16],
     prepared: &TrackingPrepared,
     image_size_mib: usize,
-    flags: &TrackingFlags,
     tracking: Option<&TrackingOptions>,
-    warnings: &mut Vec<Warning>,
+    reporter: &mut Reporter,
 ) -> Result<Option<TrackingReport>> {
-    match finish_tracking(output, fs_uuid, prepared, image_size_mib, flags) {
+    match finish_tracking(output, fs_uuid, prepared, image_size_mib, reporter) {
         Ok(finished) => Ok(Some(tracking_report(finished))),
         Err(error) => {
             if tracking.is_some_and(|tracking| tracking.allow_untracked) {
-                warnings.push(Warning::TrackingUnavailable {
+                reporter.warn(Warning::TrackingUnavailable {
                     image: output.to_path_buf(),
                     reason: format!("{error:#}"),
                 });
@@ -543,6 +587,8 @@ fn tracking_report(finished: FinishedTracking) -> TrackingReport {
                 dirty_at_create: repo.dirty_at_create,
             })
             .collect(),
+        notes: finished.notes,
+        elapsed: finished.elapsed,
     }
 }
 
@@ -822,7 +868,80 @@ mod tests {
     use crate::ext4::reader::ImageReader;
     use crate::host::git::{Repo, test_support::repo_fixture};
     use crate::tracked::sidecar::Sidecar;
-    use std::path::PathBuf;
+    use std::{path::PathBuf, sync::Mutex};
+
+    /// Keeps every callback so a test can assert what a wrapper would see.
+    #[derive(Default)]
+    struct RecordingEvents {
+        warnings: Mutex<Vec<Warning>>,
+        phases: Mutex<Vec<Phase>>,
+    }
+
+    impl Events for RecordingEvents {
+        fn warning(&self, warning: &Warning) {
+            self.warnings.lock().unwrap().push(warning.clone());
+        }
+
+        fn phase(&self, phase: Phase) {
+            self.phases.lock().unwrap().push(phase);
+        }
+    }
+
+    #[test]
+    fn the_public_options_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<CreateOptions>();
+        assert_send_sync::<TrackingOptions>();
+        assert_send_sync::<ReplacePolicy>();
+        assert_send_sync::<HostPath>();
+        assert_send_sync::<BaseImage>();
+        assert_send_sync::<Warning>();
+        assert_send_sync::<Phase>();
+    }
+
+    #[test]
+    fn events_see_import_progress_and_warnings() {
+        let Some((repository, _repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
+            return;
+        };
+        // An uncommitted file makes the repository dirty at create, which
+        // is one of the warnings the run emits.
+        std::fs::write(repository.path().join("untracked.txt"), "x\n").unwrap();
+        let output_directory = tempfile::tempdir().unwrap();
+        let output = output_directory.path().join("out.img");
+        let events = Arc::new(RecordingEvents::default());
+        let options = CreateOptions {
+            host_paths: vec![HostPath::new(repository.path(), "/opt")],
+            size_mib: Some(16),
+            tracking: Some(TrackingOptions {
+                allow_untracked: false,
+                ..Default::default()
+            }),
+            events: Some(events.clone()),
+            ..Default::default()
+        };
+
+        let report = create(&output, &options).unwrap();
+        let phases = events.phases.lock().unwrap().clone();
+        assert!(
+            phases.contains(&Phase::Importing { done: 0, total: 1 }),
+            "{phases:?}"
+        );
+        assert!(
+            phases.contains(&Phase::Importing { done: 1, total: 1 }),
+            "{phases:?}"
+        );
+        assert!(phases.contains(&Phase::Publishing), "{phases:?}");
+        let warnings = events.warnings.lock().unwrap().clone();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| matches!(warning, Warning::DirtyAtCreate { .. })),
+            "{warnings:?}"
+        );
+        // The report keeps exactly what the callbacks observed.
+        assert_eq!(report.warnings, warnings);
+    }
 
     fn options_for(source: &Path, target: &str, allow_untracked: bool) -> CreateOptions {
         CreateOptions {
