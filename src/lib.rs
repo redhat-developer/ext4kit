@@ -13,7 +13,10 @@
 //! - [`host`] and [`oci`]: importers for host directories and OCI images.
 //! - [`tracked`]: turning the state of an image into git commits, read
 //!   through [`ext4::reader::ImageReader`].
+//! - [`api`]: the entry points a wrapper calls, taking plain data and
+//!   returning typed reports.
 
+pub mod api;
 pub mod ext4;
 pub mod host;
 pub mod oci;

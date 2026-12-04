@@ -795,16 +795,37 @@ fn remove_tracking_files(output: &Path) -> Result<()> {
     })
 }
 
+/// What [`finish_tracking`] wrote, for the API's create report.
+#[derive(Debug)]
+pub struct FinishedTracking {
+    pub sidecar_path: PathBuf,
+    pub label: String,
+    pub repos: Vec<FinishedRepo>,
+}
+
+/// One repository's base ref, as written by [`finish_tracking`].
+#[derive(Debug)]
+pub struct FinishedRepo {
+    pub root: String,
+    pub base_commit: String,
+    pub dirty_at_create: bool,
+}
+
 /// Steps 6 and 7: the base refs (one commit per repository, parented on
-/// HEAD) and the sidecar. A failure here leaves the image valid, so it
-/// is reported, partial refs are removed, and the create still succeeds.
+/// HEAD) and the sidecar.
+///
+/// A failed ref write is rolled back by [`commit::write_base_refs`]. A
+/// sidecar write that fails after the refs exist removes those refs by
+/// SHA, so a foreign ref of the same name is never touched; an `Err`
+/// normally leaves nothing behind, and when that removal fails too the
+/// message names the refs that remain.
 pub fn finish_tracking(
     output: &Path,
     uuid: [u8; 16],
     prepared: &TrackingPrepared,
     image_size_mib: usize,
     flags: &TrackingFlags,
-) {
+) -> Result<FinishedTracking> {
     let started = Instant::now();
     let options = BaseOptions {
         label: prepared.label.clone(),
@@ -816,19 +837,9 @@ pub fn finish_tracking(
         max_total_bytes: image_size_mib as u64 * 1024 * 1024,
         unix_time: unix_now(),
     };
-    let result = commit::write_base_refs(output, &prepared.mappings, &options);
-    let outcome = match result {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            // write_base_refs removes the refs it created before failing,
-            // so there is nothing left to clean up here.
-            eprintln!(
-                "warning: folder tracking is unavailable for {}: {error:#}",
-                output.display()
-            );
-            return;
-        }
-    };
+    // write_base_refs removes the refs it created before failing, so
+    // there is nothing left to clean up here.
+    let outcome = commit::write_base_refs(output, &prepared.mappings, &options)?;
     // Announcing the baseline waits for the sidecar: it is the sidecar
     // that publishes the refs, so a failed write must not leave the user
     // reading about a baseline that is then removed again.
@@ -854,6 +865,14 @@ pub fn finish_tracking(
             dirty_at_create: repo.dirty_at_create,
         });
     }
+    let finished_repos: Vec<FinishedRepo> = records
+        .iter()
+        .map(|record| FinishedRepo {
+            root: record.root.clone(),
+            base_commit: record.base_commit.clone(),
+            dirty_at_create: record.dirty_at_create,
+        })
+        .collect();
     let sidecar = Sidecar {
         tool: format!("ext4kit {}", env!("CARGO_PKG_VERSION")),
         created_unix: options.unix_time,
@@ -864,26 +883,32 @@ pub fn finish_tracking(
         repos: records,
     };
     if let Err(error) = sidecar.write(output) {
-        eprintln!(
-            "warning: folder tracking is unavailable for {}: {error:#}",
-            output.display()
-        );
         // Remove the refs this run created, by SHA: a foreign ref that
         // happens to carry the same label must survive our failure. Each
         // repository gets only its own pair: update-ref transactions are
         // atomic, and one that names the same ref twice, or another
         // repository's SHA, fails as a whole and deletes nothing.
         let reference = format!("refs/ext4kit/{}/base", prepared.label);
+        let mut leftovers = Vec::new();
         for base in &outcome.repos {
             let owned = [(reference.clone(), base.base_commit.clone())];
-            if let Err(error) = Repo::at(&base.root).delete_refs_exact(&owned) {
-                eprintln!(
-                    "warning: cannot remove {reference} in {}: {error:#}",
-                    base.root
-                );
+            if let Err(cleanup) = Repo::at(&base.root).delete_refs_exact(&owned) {
+                leftovers.push(format!(
+                    "{} ({reference} at {}, {cleanup:#})",
+                    base.root, base.base_commit
+                ));
             }
         }
-        return;
+        let mut message = format!("{error:#}");
+        if !leftovers.is_empty() {
+            // The one failure that leaves state behind: say exactly which
+            // refs, so a retry can delete them by SHA.
+            message.push_str(&format!(
+                "; the base refs this run created could not all be removed: {}",
+                leftovers.join("; ")
+            ));
+        }
+        return Err(anyhow::anyhow!(message));
     }
     if flags.verbose {
         eprintln!(
@@ -900,6 +925,11 @@ pub fn finish_tracking(
             prepared.label, base.base_commit, base.root
         );
     }
+    Ok(FinishedTracking {
+        sidecar_path: Sidecar::path_for(output),
+        label: prepared.label.clone(),
+        repos: finished_repos,
+    })
 }
 
 #[cfg(test)]

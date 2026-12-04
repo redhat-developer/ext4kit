@@ -29,12 +29,11 @@ pub struct RemoteImage {
 }
 
 impl RemoteImage {
-    /// Resolves `image` (optionally prefixed with `docker://`) to a
-    /// linux/amd64 manifest.  Only anonymous registry access is supported.
+    /// Resolves `image`, a bare OCI reference without a `docker://`
+    /// transport prefix, to a linux/amd64 manifest. Only anonymous registry
+    /// access is supported.
     pub async fn resolve(image: &str) -> Result<Self> {
         let reference: Reference = image
-            .strip_prefix("docker://")
-            .unwrap_or(image)
             .parse()
             .with_context(|| format!("invalid OCI image reference {image:?}"))?;
         // The resulting filesystem is Linux even when ext4kit itself runs on

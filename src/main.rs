@@ -1,17 +1,9 @@
 use clap::{Args, Parser, Subcommand};
 use ext4kit::{
+    api::{self, BaseImage, CreateOptions, HostPath, ReplacePolicy, TrackingOptions, Warning},
     ext4::Ext4ImageBuilder,
-    ext4::format::EXT4_ROOT_INO,
     host::HostTree,
-    oci::{
-        image_size_mib,
-        local::{Engine, LocalImage},
-        remote::RemoteImage,
-    },
     tracked::{
-        create::{
-            TrackedSource, TrackingFlags, finish_tracking, prepare_tracking, retire_old_tracking,
-        },
         names,
         sidecar::Sidecar,
         snapshot::{self, PlannedChanges, RepoChanges, RepoOutcome, RepoReport, SnapshotOptions},
@@ -317,22 +309,24 @@ fn main() -> ExitCode {
             replace_mounted,
             discard_unsnapshotted,
             verbose,
-        } => run_create(
+        } => run_create(CreateArgs {
             add,
             from,
             output,
             size,
             chown,
             root_owner,
-            TrackingFlags {
-                track,
+            tracking: track.then_some(TrackingOptions {
                 label,
                 include_ignored,
+                allow_untracked: true,
+                verbose,
+            }),
+            replace: ReplacePolicy {
                 replace_mounted,
                 discard_unsnapshotted,
-                verbose,
             },
-        )
+        })
         .map(|()| ExitCode::SUCCESS),
         Command::Snapshot {
             image,
@@ -359,136 +353,62 @@ fn main() -> ExitCode {
     })
 }
 
-fn run_create(
+/// The parsed `create` flags, before they become a [`CreateOptions`].
+struct CreateArgs {
     add: Vec<String>,
     from: Option<String>,
     output: PathBuf,
     size: Option<usize>,
     chown: Option<(u32, u32)>,
     root_owner: Option<(u32, u32)>,
-    tracking_flags: TrackingFlags,
-) -> anyhow::Result<()> {
-    let additions: Vec<Addition> = add
-        .iter()
-        .map(|add| parse_add(add))
-        .collect::<Result<_, _>>()?;
-    let destination_directories = destination_directories(&additions);
-    reject_target_collisions(&additions, &destination_directories)?;
-    if size.is_some_and(|size| size < 16) {
-        anyhow::bail!("--size must be at least 16 MiB");
-    }
-    // The tracking checks (overlap, discovery, dirty, label) all run
-    // before Ext4ImageBuilder::new_file truncates the output, so a
-    // refusal leaves the old image, sidecar and refs exactly as they
-    // were.
-    let sources: Vec<TrackedSource> = additions
-        .iter()
-        .map(|addition| {
-            Ok(TrackedSource {
-                source: addition.source.clone(),
-                target: addition.target(),
-                is_dir: addition.is_directory()?,
-            })
-        })
-        .collect::<anyhow::Result<_>>()?;
-    let (tracking, old_tracking) = prepare_tracking(&sources, &output, &tracking_flags)?;
-    // The runtime only drives engine and registry I/O; image import itself
-    // runs on this thread and blocks on it.
-    let base = match from.as_deref() {
-        Some(image) => {
-            let runtime = tokio::runtime::Runtime::new()?;
-            let source = runtime.block_on(resolve_image(image))?;
-            Some((runtime, source))
-        }
-        None => None,
+    tracking: Option<TrackingOptions>,
+    replace: ReplacePolicy,
+}
+
+fn run_create(args: CreateArgs) -> anyhow::Result<()> {
+    let options = CreateOptions {
+        host_paths: args
+            .add
+            .iter()
+            .map(|add| HostPath::parse(add))
+            .collect::<anyhow::Result<_>>()?,
+        base: args.from.as_deref().map(BaseImage::parse).transpose()?,
+        size_mib: args.size.map(|size| size as u64),
+        host_owner: args.chown,
+        root_owner: args.root_owner,
+        no_journal: false,
+        tracking: args.tracking,
+        replace: args.replace,
     };
-    let base_size = base
-        .as_ref()
-        .map(|(_, source)| source.size_mib())
-        .transpose()?;
-    // Retiring the old tracking state runs after the network work — a
-    // registry failure must leave the old image tracked, refs and sidecar
-    // untouched — but before the host scan: the scan snapshots the tree
-    // the import later reads from, and retiring between them would delete
-    // refs the import still expects. Retirement takes the old image's
-    // final snapshot, then moves its refs to previous/. Everything after
-    // this point until `new_file` is local.
-    retire_old_tracking(&output, old_tracking.as_ref(), &tracking_flags)?;
-    let (image_size_mb, host_trees) = match size {
-        Some(size) => {
-            if let Some(estimate) = base_size.filter(|&estimate| estimate > size) {
-                eprintln!(
-                    "warning: --size {size} is below the base image estimate of {estimate} MiB"
-                );
-            }
-            (size, None)
-        }
-        None => {
-            let trees: Vec<HostTree> = additions
-                .iter()
-                .map(|addition| HostTree::scan(&addition.source))
-                .collect::<Result<_, _>>()?;
-            let host_size = Ext4ImageBuilder::recommended_image_size_mib_for_trees(
-                &trees,
-                destination_directories.len(),
-            )?;
-            let size = output_image_size_mib(host_size, base_size, !additions.is_empty())?;
-            (size, Some(trees))
-        }
-    };
-    println!(
-        "Creating {image_size_mb}MiB ext4 filesystem image from {} addition(s)...",
-        additions.len()
-    );
-    let mut builder = Ext4ImageBuilder::new_file(image_size_mb, &output)?;
-
-    builder.create_root_dir()?;
-    builder.create_lost_and_found()?;
-    builder.reserve_inodes();
-    builder.set_host_owner(chown);
-
-    if let Some((runtime, source)) = &base {
-        match source {
-            ImageSource::Local(image) => {
-                println!("Importing local {} image...", image.engine());
-                image.import(&mut builder, runtime.handle())?;
-            }
-            ImageSource::Remote(image) => {
-                println!("Importing OCI image...");
-                image.import(&mut builder, runtime.handle())?;
-            }
-        }
-    }
-
-    // Import a directory before anything that needs it as a destination.  This
-    // lets `--add b:/a` provide `/a/b` for a later `--add c:/a/b`.
-    let mut import_order: Vec<_> = (0..additions.len()).collect();
-    import_order.sort_by_key(|&index| additions[index].target().matches('/').count());
-    for index in import_order {
-        let tree = host_trees.as_ref().map(|trees| &trees[index]);
-        import_addition(&mut builder, &additions[index], tree)?;
-    }
-
-    // Applied last so a root entry in a --from layer cannot override it.
-    if let Some((uid, gid)) = root_owner {
-        builder.set_inode_owner(EXT4_ROOT_INO, uid, gid)?;
-    }
-
-    builder.write_to_file(output.to_str().ok_or_else(|| {
-        anyhow::anyhow!("output path is not valid UTF-8: {}", output.display())
-    })?)?;
-
-    println!("Ext4 image successfully generated at: {}", output.display());
-    if let Some(prepared) = tracking {
-        finish_tracking(
-            &output,
-            builder.superblock.s_uuid,
-            &prepared,
-            image_size_mb,
-            &tracking_flags,
-        );
+    let report = api::create(&args.output, &options)?;
+    for warning in &report.warnings {
+        print_warning(warning);
     }
     Ok(())
+}
+
+/// Renders one library warning; the text and the flag advice live here,
+/// next to the flags they describe, not in the library.
+fn print_warning(warning: &Warning) {
+    match warning {
+        Warning::TrackingUnavailable { image, reason } => eprintln!(
+            "warning: folder tracking is unavailable for {}: {reason}",
+            image.display()
+        ),
+        Warning::StaleReportNotRemoved { path, reason } => eprintln!(
+            "warning: cannot remove the stale snapshot report {}: {reason}",
+            path.display()
+        ),
+        Warning::SizeBelowEstimate {
+            requested_mib,
+            estimate_mib,
+        } => eprintln!(
+            "warning: --size {requested_mib} is below the base image estimate of {estimate_mib} MiB"
+        ),
+        Warning::PartialRefCleanup { repo, reason } => {
+            eprintln!("warning: cannot remove the base refs in {repo}: {reason}");
+        }
+    }
 }
 
 /// Runs `ext4kit snapshot`: appends the image's state to the label's chain
@@ -852,31 +772,6 @@ fn print_snapshot_footer(sidecar: &Sidecar, published: &[(&RepoReport, &str)]) {
     );
 }
 
-/// Imports one addition: a host directory is merged into an existing image
-/// directory of the same name, anything else replaces the existing entry.
-/// A pre-scanned `tree` is imported without walking the host again.
-fn import_addition(
-    builder: &mut Ext4ImageBuilder,
-    addition: &Addition,
-    tree: Option<&HostTree>,
-) -> anyhow::Result<()> {
-    let destination_parent = builder.ensure_host_destination(&addition.destination)?;
-    let name = addition.name();
-    match builder.lookup_dir_entry(destination_parent, name)? {
-        Some(inode) if addition.is_directory()? && builder.is_directory(inode) => {
-            builder.overlay_host_directory(inode, &addition.source)?;
-        }
-        _ => {
-            builder.remove_dir_entry(destination_parent, name)?;
-            match tree {
-                Some(tree) => builder.import_host_tree(destination_parent, tree)?,
-                None => builder.import_host_path_streaming(destination_parent, &addition.source)?,
-            };
-        }
-    }
-    Ok(())
-}
-
 /// Runs one `edit` action on `image`.  `cat` and `test` open the image
 /// read-only.  Every other action saves the image afterwards, also when it
 /// failed: builder operations validate before they commit, so the state in
@@ -947,11 +842,11 @@ fn apply_edit(builder: &mut Ext4ImageBuilder, action: EditAction) -> anyhow::Res
             builder.chown_path(&path, uid, gid, recursive)?;
         }
         EditAction::Add { chown, source } => {
-            let addition = parse_add(&source)?;
-            let tree = HostTree::scan(&addition.source)?;
+            let host_path = HostPath::parse(&source)?;
+            let tree = HostTree::scan(host_path.source())?;
             builder.ensure_room_for_host_tree(&tree)?;
             builder.set_host_owner(chown);
-            import_addition(builder, &addition, Some(&tree))?;
+            host_path.import_into(builder, Some(&tree))?;
         }
         EditAction::Write {
             mode,
@@ -991,171 +886,6 @@ fn apply_edit(builder: &mut Ext4ImageBuilder, action: EditAction) -> anyhow::Res
     Ok(())
 }
 
-enum ImageSource {
-    Local(LocalImage),
-    Remote(Box<RemoteImage>),
-}
-
-impl ImageSource {
-    fn size_mib(&self) -> anyhow::Result<usize> {
-        match self {
-            Self::Local(image) => local_image_size_mib(image.size()),
-            Self::Remote(image) => image.size_mib(),
-        }
-    }
-}
-
-/// Resolves explicit transports first; a plain name favors a locally present
-/// image and otherwise uses the registry without ever pulling through an engine.
-async fn resolve_image(image: &str) -> anyhow::Result<ImageSource> {
-    match requested_transport(image)? {
-        RequestedTransport::Local(engine, name) => {
-            let image = LocalImage::find(name, &[engine], true)
-                .await?
-                .expect("strict lookup reports a missing image as an error");
-            Ok(ImageSource::Local(image))
-        }
-        RequestedTransport::Remote => Ok(ImageSource::Remote(Box::new(
-            RemoteImage::resolve(image).await?,
-        ))),
-        RequestedTransport::Auto => {
-            match LocalImage::find(image, &[Engine::Podman, Engine::Docker], false).await? {
-                Some(local) => Ok(ImageSource::Local(local)),
-                None => Ok(ImageSource::Remote(Box::new(
-                    RemoteImage::resolve(image).await?,
-                ))),
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum RequestedTransport<'a> {
-    Local(Engine, &'a str),
-    Remote,
-    Auto,
-}
-
-fn requested_transport(image: &str) -> anyhow::Result<RequestedTransport<'_>> {
-    Ok(if let Some(name) = image.strip_prefix("docker-daemon:") {
-        RequestedTransport::Local(Engine::Docker, name)
-    } else if let Some(name) = image.strip_prefix("containers-storage:") {
-        RequestedTransport::Local(Engine::Podman, name)
-    } else if image.starts_with("docker://") {
-        RequestedTransport::Remote
-    } else if image.starts_with("oci:") {
-        // In containers tooling `oci:` names a local OCI layout directory.
-        anyhow::bail!("OCI layout directories are not supported; use docker://REFERENCE")
-    } else {
-        RequestedTransport::Auto
-    })
-}
-
-fn local_image_size_mib(size: u64) -> anyhow::Result<usize> {
-    // Keep the computation integral: floor(size * 1.2) plus the buffer, then
-    // round the resulting filesystem allocation up to a MiB.
-    let payload = size
-        .checked_mul(6)
-        .ok_or_else(|| anyhow::anyhow!("local image size calculation overflow"))?
-        / 5;
-    image_size_mib(payload, 1)
-}
-
-/// Combines the independent base-image and host-tree sizing estimates.
-fn output_image_size_mib(
-    host_size: usize,
-    image_size: Option<usize>,
-    has_host_additions: bool,
-) -> anyhow::Result<usize> {
-    match (image_size, has_host_additions) {
-        (Some(image_size), true) => host_size
-            .checked_add(image_size)
-            .ok_or_else(|| anyhow::anyhow!("combined image size overflows usize")),
-        (Some(image_size), false) => Ok(image_size),
-        (None, _) => Ok(host_size),
-    }
-}
-
-/// One source entry and the absolute directory where its basename is placed.
-#[derive(Debug)]
-struct Addition {
-    source: PathBuf,
-    destination: String,
-}
-
-impl Addition {
-    /// The source basename, validated while parsing.
-    fn name(&self) -> &str {
-        self.source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("additions validate their source name while parsing")
-    }
-
-    fn target(&self) -> String {
-        if self.destination == "/" {
-            format!("/{}", self.name())
-        } else {
-            format!("{}/{}", self.destination, self.name())
-        }
-    }
-
-    fn is_directory(&self) -> anyhow::Result<bool> {
-        Ok(fs::symlink_metadata(&self.source)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "cannot inspect add source {}: {error}",
-                    self.source.display()
-                )
-            })?
-            .file_type()
-            .is_dir())
-    }
-}
-
-/// Parses `host-path` or `host-path:/absolute/image/path` into one addition.
-/// A bare host path targets the image root; a `C:/` Windows drive prefix is
-/// not treated as a destination separator.
-fn parse_add(add: &str) -> anyhow::Result<Addition> {
-    let destination_separator = add
-        .rfind(":/")
-        .filter(|&index| !is_windows_drive_separator(add, index));
-    match destination_separator {
-        Some(separator) => {
-            let source = &add[..separator];
-            let destination = normalize_destination(&add[separator + 1..])?;
-            if source.is_empty() {
-                anyhow::bail!("add source cannot be empty");
-            }
-            let source = PathBuf::from(normalize_verbatim_source(source));
-            validate_add_source(&source)?;
-            Ok(Addition {
-                source,
-                destination,
-            })
-        }
-        None => {
-            let source = PathBuf::from(normalize_verbatim_source(add));
-            validate_add_source(&source)?;
-            Ok(Addition {
-                source,
-                destination: "/".to_owned(),
-            })
-        }
-    }
-}
-
-/// Rewrites `/` to `\` after a `\\?\` prefix. Verbatim paths reach the
-/// filesystem without Win32 normalization, where `/` is an ordinary
-/// filename byte, so `\\?\C:/dir` cannot be opened even though the same
-/// slashes are fine in `C:/dir` and get normalized in `//?/C:/dir`.
-fn normalize_verbatim_source(source: &str) -> String {
-    match source.strip_prefix(r"\\?\") {
-        Some(rest) if rest.contains('/') => format!(r"\\?\{}", rest.replace('/', "\\")),
-        _ => source.to_owned(),
-    }
-}
-
 /// Parses a `--chown` or `--root-owner` `UID[:GID]`. Only numeric IDs are accepted: the host has no
 /// account database for the guest, and names in a --from image's /etc/passwd
 /// need not match the users of the VM the image is attached to.
@@ -1182,105 +912,14 @@ fn parse_mode(value: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("mode must be octal from 0 to 7777, got {value:?}"))
 }
 
-/// Rejects filesystem roots, which have no name to place in the image.
-fn validate_add_source(source: &Path) -> anyhow::Result<()> {
-    match source.file_name().and_then(|name| name.to_str()) {
-        Some(_) => Ok(()),
-        None if source.parent().is_none() => anyhow::bail!(
-            "add source is a filesystem root and cannot be imported as a named image entry: {}",
-            source.display()
-        ),
-        None => anyhow::bail!(
-            "add source has no valid UTF-8 file name: {}",
-            source.display()
-        ),
-    }
-}
-
-/// Returns whether `index` is the `:/` portion of a Windows `C:/` prefix.
-fn is_windows_drive_separator(value: &str, index: usize) -> bool {
-    let Some(&drive) = value.as_bytes().get(index.saturating_sub(1)) else {
-        return false;
-    };
-    if !drive.is_ascii_alphabetic() {
-        return false;
-    }
-    let prefix = &value[..index - 1];
-    prefix.is_empty() || prefix.ends_with("\\\\?\\") || prefix.ends_with("//?/")
-}
-
-/// Canonicalizes a CLI destination to an absolute slash-separated image path.
-fn normalize_destination(destination: &str) -> anyhow::Result<String> {
-    if !destination.starts_with('/') {
-        anyhow::bail!("destination must be an absolute image path: {destination}");
-    }
-    let components: Vec<_> = destination
-        .split('/')
-        .filter(|component| !component.is_empty())
-        .collect();
-    if components
-        .iter()
-        .any(|component| *component == "." || *component == "..")
-    {
-        anyhow::bail!("destination cannot contain '.' or '..': {destination}");
-    }
-    Ok(if components.is_empty() {
-        "/".to_owned()
-    } else {
-        format!("/{}", components.join("/"))
-    })
-}
-
-/// Returns every distinct directory that must be created for `additions`.
-fn destination_directories(additions: &[Addition]) -> HashSet<String> {
-    additions
-        .iter()
-        .flat_map(|addition| {
-            let mut path = String::new();
-            addition
-                .destination
-                .split('/')
-                .filter(|component| !component.is_empty())
-                .map(move |component| {
-                    path.push('/');
-                    path.push_str(component);
-                    path.clone()
-                })
-        })
-        .collect()
-}
-
-/// Rejects additions whose basenames would map to the same image path.
-fn reject_target_collisions(
-    additions: &[Addition],
-    destination_directories: &HashSet<String>,
-) -> anyhow::Result<()> {
-    let mut targets = HashSet::new();
-    for addition in additions {
-        let target = addition.target();
-        if !targets.insert(target.clone()) {
-            anyhow::bail!("multiple additions target {target}");
-        }
-        if destination_directories.contains(&target) && !addition.is_directory()? {
-            anyhow::bail!(
-                "addition targets {target}, which is also needed as another addition's destination directory"
-            );
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        Addition, COLLAPSE_MIN, Cli, Command, EditAction, PathTest, RequestedTransport,
-        collapsed_lines, destination_directories, local_image_size_mib, output_image_size_mib,
-        parse_add, parse_mode, parse_owner, reject_target_collisions, requested_transport,
+        COLLAPSE_MIN, Cli, Command, EditAction, PathTest, collapsed_lines, parse_mode, parse_owner,
         summarize_paths,
     };
     use clap::Parser;
-    use ext4kit::oci::local::Engine;
-    use std::{fs, path::PathBuf};
+    use std::path::PathBuf;
 
     #[test]
     fn planned_paths_are_escaped_for_the_terminal() {
@@ -1562,105 +1201,6 @@ mod tests {
         assert_eq!(from.as_deref(), Some("docker://example/image"));
         assert_eq!(add, vec![String::from("host:/opt")]);
         assert_eq!(size, None);
-    }
-
-    #[test]
-    fn routes_explicit_transports() {
-        assert_eq!(
-            requested_transport("docker://example/image").unwrap(),
-            RequestedTransport::Remote
-        );
-        assert_eq!(
-            requested_transport("docker-daemon:alpine:latest").unwrap(),
-            RequestedTransport::Local(Engine::Docker, "alpine:latest")
-        );
-        assert_eq!(
-            requested_transport("containers-storage:alpine").unwrap(),
-            RequestedTransport::Local(Engine::Podman, "alpine")
-        );
-        assert_eq!(
-            requested_transport("alpine:latest").unwrap(),
-            RequestedTransport::Auto
-        );
-        assert!(requested_transport("oci:/tmp/layout").is_err());
-    }
-
-    #[test]
-    fn local_size_adds_twenty_percent_and_a_512_mib_buffer() {
-        assert_eq!(local_image_size_mib(100 * 1024 * 1024).unwrap(), 632);
-    }
-
-    #[test]
-    fn sizing_combines_from_image_and_host_additions_without_explicit_size() {
-        assert_eq!(output_image_size_mib(128, Some(640), true).unwrap(), 768);
-    }
-
-    #[test]
-    fn sizing_uses_only_the_from_image_when_there_are_no_host_additions() {
-        assert_eq!(output_image_size_mib(128, Some(640), false).unwrap(), 640);
-    }
-
-    #[test]
-    fn sizing_uses_the_host_tree_estimate_without_a_from_image() {
-        assert_eq!(output_image_size_mib(128, None, true).unwrap(), 128);
-    }
-
-    #[test]
-    fn add_destination_preserves_windows_drive_prefix() {
-        let addition = parse_add(r"C:\\work\\hosts:/etc").unwrap();
-        assert_eq!(
-            addition.source,
-            std::path::PathBuf::from(r"C:\\work\\hosts")
-        );
-        assert_eq!(addition.destination, "/etc");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn add_without_destination_preserves_forward_slash_drive_path() {
-        let addition = parse_add("C:/work/hosts").unwrap();
-        assert_eq!(addition.source, std::path::PathBuf::from("C:/work/hosts"));
-        assert_eq!(addition.destination, "/");
-    }
-
-    #[test]
-    fn extended_windows_drive_path_is_not_a_destination_separator() {
-        let addition = parse_add(r"\\?\C:/work/hosts").unwrap();
-        assert_eq!(addition.source, PathBuf::from(r"\\?\C:\work\hosts"));
-        assert_eq!(addition.destination, "/");
-        let addition = parse_add(r"\\?\C:/work/hosts:/etc").unwrap();
-        assert_eq!(addition.source, PathBuf::from(r"\\?\C:\work\hosts"));
-        assert_eq!(addition.destination, "/etc");
-        let addition = parse_add(r"\\?\C:\work\hosts").unwrap();
-        assert_eq!(addition.source, PathBuf::from(r"\\?\C:\work\hosts"));
-        assert_eq!(addition.destination, "/");
-    }
-
-    #[test]
-    fn root_add_source_has_a_specific_error() {
-        let error = parse_add("/").unwrap_err();
-        assert!(error.to_string().contains("filesystem root"));
-    }
-
-    #[test]
-    fn directory_target_can_supply_another_destination_path() {
-        let base = std::env::temp_dir().join(format!("ext4kit-main-test-{}", std::process::id()));
-        let directory = base.join("b");
-        fs::create_dir_all(&directory).unwrap();
-        let additions = vec![
-            Addition {
-                source: directory,
-                destination: "/a".to_owned(),
-            },
-            Addition {
-                source: PathBuf::from("c"),
-                destination: "/a/b".to_owned(),
-            },
-        ];
-        let directories = destination_directories(&additions);
-        assert!(directories.contains("/a/b"));
-        assert!(reject_target_collisions(&additions, &directories).is_ok());
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
