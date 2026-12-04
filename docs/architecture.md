@@ -13,6 +13,14 @@
   coreutils-style operations behind `ext4kit edit`.
 * `host/` imports host files, directories, and symlinks (`tree.rs` holds the pre-scanned `HostTree` arena used for sizing).
 * `oci/` streams OCI image layers from a registry or a local container engine.
+* `tracked/` turns image state into git commits. It reads the image only
+  through `ext4::reader::ImageReader`, a read-only positional reader that
+  tolerates the state of a running VM, validates every on-disk index and
+  never replays a journal. `scan.rs` walks the sidecar's mappings,
+  `commit.rs` turns a scan into a fast-import stream through `host::git`,
+  `snapshot/` holds the publication gates, the per-repository
+  compare-and-swap and the JSON report, and `create.rs` writes the baseline
+  and retires old tracking.
 
 CLI image creation uses a destination-file-backed mapping. Ext4 blocks are
 written into that mapping as they are allocated, and regular-file payloads are
@@ -40,5 +48,28 @@ ext4kit's own format: the exact feature set it writes, 4 KiB blocks, 256-byte
 inodes, no reserved GDT blocks, a clean state and counters that match the
 bitmaps. Images made by `mke2fs` (journal, `flex_bg`, `64bit`, checksums) are
 rejected rather than silently stripped of metadata.
+
+## Snapshot publication
+
+`ImageReader` reads inodes and directory blocks only: it never loads the
+bitmaps, never writes and never memory-maps, so it can inspect an image a
+VM has attached. Its inode cache serves the walk, while
+`read_inode_fresh` bypasses it so a walked inode is read exactly once for
+streaming; the extent reader validates every index and bounds the reads.
+Because the image may be live, the snapshot driver checks the sidecar's
+UUID and the image state before walking anything.
+
+Each repository's commit is built into a per-run scratch ref under
+`refs/ext4kit/<label>/pending/`, so a killed run leaves a ref the next run
+sweeps instead of a half-published `head`. Immediately before the update
+the driver re-reads the superblock and journal — and, on a journal-less
+image, every inode the walk visited — and writes the commit only when the
+gates pass. The update is one `git update-ref --stdin` compare-and-swap;
+a loser reports the repository as concurrent and leaves the mover's value
+in place. Publication is not atomic across repositories: a failure is
+reported per repository without rolling back one that published. The
+sidecar is only read here — `create` owns its lifecycle — and the JSON
+report beside the image is derived data whose write failure never fails a
+snapshot.
 
 An agent harness will become a sibling component to `ext4` when concrete functionality exists.
