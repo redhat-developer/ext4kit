@@ -232,7 +232,11 @@ pub fn snapshot(image: &Path, options: &SnapshotOptions) -> Result<SnapshotOutco
         );
     }
 
-    let mut notes = Vec::new();
+    // The reader's state warnings are facts about the image the user must
+    // see, but they never refuse a snapshot: the snapshot only reads, and a
+    // filesystem the kernel flagged still holds readable state. The one
+    // today is `EXT2_ERROR_FS`, which asks for e2fsck once the VM stops.
+    let mut notes = state.warnings.clone();
     if let Some(mismatch) = &uuid_mismatch {
         notes.push(format!(
             "the image UUID {} does not match the sidecar's {}; \

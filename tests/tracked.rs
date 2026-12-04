@@ -10,7 +10,10 @@
 mod common;
 
 use common::{Image, arg, ext4kit};
-use ext4kit::ext4::format::{BLOCK_SIZE, EXT4_EXTENTS_FL};
+use ext4kit::ext4::Ext4ImageBuilder;
+use ext4kit::ext4::format::{
+    BLOCK_SIZE, EXT2_ERROR_FS, EXT4_EXTENTS_FL, EXT4_FEATURE_COMPAT_HAS_JOURNAL,
+};
 use ext4kit::ext4::reader::ImageReader;
 use ext4kit::tracked::{normalize_host_path, snapshot as snapshot_lib};
 use serde_json::Value;
@@ -344,6 +347,87 @@ fn mark_journal_nonempty(image: &Path) {
         .unwrap();
     // jbd2 fields are big-endian; 0x1C is s_start.
     file.write_all(&1u32.to_be_bytes()).unwrap();
+}
+
+/// The primary superblock starts after the 1 KiB boot block. ext4kit writes
+/// no `metadata_csum`, so patching a field directly needs no checksum update.
+const SUPERBLOCK: usize = 1024;
+/// `s_free_blocks_count_lo` (immediately followed by `s_free_inodes_count`).
+const S_FREE_BLOCKS_COUNT_LO: usize = 0x0C;
+/// `s_state`.
+const S_STATE: usize = 0x3A;
+/// `s_feature_compat`.
+const S_FEATURE_COMPAT: usize = 0x5C;
+
+/// Sets `EXT2_ERROR_FS` in the primary superblock's state: the flag the
+/// kernel leaves after it found an error. The reader warns about it; a
+/// snapshot must still publish, because it only reads.
+fn mark_errors_flagged(image: &Path) {
+    let mut bytes = fs::read(image).unwrap();
+    let offset = SUPERBLOCK + S_STATE;
+    let state = u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) | EXT2_ERROR_FS;
+    bytes[offset..offset + 2].copy_from_slice(&state.to_le_bytes());
+    fs::write(image, bytes).unwrap();
+}
+
+/// Clears `HAS_JOURNAL`, so the reader treats the image as journal-less and
+/// the stability pass runs. The journal inode stays in place: the reader
+/// only consults the feature bit.
+fn make_journal_less(image: &Path) {
+    let mut bytes = fs::read(image).unwrap();
+    let offset = SUPERBLOCK + S_FEATURE_COMPAT;
+    let compat = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+        & !EXT4_FEATURE_COMPAT_HAS_JOURNAL;
+    bytes[offset..offset + 4].copy_from_slice(&compat.to_le_bytes());
+    fs::write(image, bytes).unwrap();
+}
+
+/// Makes the superblock's free counters disagree with the bitmaps — the
+/// drift e2fsck fixes. A snapshot reads only inodes and directories, so the
+/// counters must not block it.
+fn drift_free_counters(image: &Path) {
+    let mut bytes = fs::read(image).unwrap();
+    let offset = SUPERBLOCK + S_FREE_BLOCKS_COUNT_LO;
+    bytes[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+    bytes[offset + 4..offset + 8].copy_from_slice(&0u32.to_le_bytes());
+    fs::write(image, bytes).unwrap();
+}
+
+/// The library's snapshot switches, with the limits create recorded in the
+/// sidecar and no seam set. Tests adjust one field each.
+fn snapshot_options() -> snapshot_lib::SnapshotOptions {
+    snapshot_lib::SnapshotOptions {
+        max_blob_bytes: 1 << 20,
+        max_total_bytes: 1 << 20,
+        unix_time: 1_700_000_000,
+        allow_unstable: false,
+        ignore_uuid: false,
+        crash_recovery_ok: false,
+        before_publish: None,
+        after_build: None,
+        dry_run: false,
+    }
+}
+
+/// Rewrites `/opt/repo/a.txt` into `data` through the builder, the way a
+/// guest write between the walk and the gate would. The UUID, the directory
+/// and every other inode stay as they were.
+fn rewrite_image_file(image: &Path, data: &[u8]) {
+    let mut builder = Ext4ImageBuilder::open(image).expect("the image opens for writing");
+    let directory = builder
+        .resolve_directory("/opt/repo")
+        .unwrap()
+        .expect("the mapping directory exists");
+    let ino = builder
+        .lookup_dir_entry(directory, "a.txt")
+        .unwrap()
+        .expect("a.txt exists");
+    builder
+        .replace_file_contents(ino, data, data.len() as u64)
+        .unwrap();
+    builder
+        .write_to_file(image.to_str().expect("a UTF-8 temp path"))
+        .unwrap();
 }
 
 #[test]
@@ -2531,4 +2615,354 @@ fn a_failed_sidecar_write_removes_the_base_refs_in_every_repository() {
         let refs = git_stdout(repo, &["for-each-ref", "refs/ext4kit/"]);
         assert!(refs.is_empty(), "{}: {refs}", repo.display());
     }
+}
+
+/// A created image with one agent edit, ready for a snapshot that has
+/// something to publish.
+fn tracked_image_with_an_edit(fixture: &Fixture, name: &str) -> PathBuf {
+    let image = fixture.image(name);
+    create_ok(&fixture.repo, &[], &image);
+    let host = fixture.directory.path().join("b.txt");
+    fs::write(&host, "b\n").unwrap();
+    edit_ok(&image, &["write", &arg(&host), "/opt/repo/b.txt"]);
+    image
+}
+
+#[test]
+fn an_upfront_freeze_gate_publishes_nothing() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = tracked_image_with_an_edit(&fixture, "out.img");
+    // The guest is running: the kernel holds needs_recovery set until a
+    // freeze flushes the journal.
+    mark_mounted(&image);
+    let image_bytes = file_hash(&image);
+
+    let output = snapshot(&image, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("refusing to snapshot"), "{stderr}");
+    assert!(stderr.contains("freeze was lost"), "{stderr}");
+    assert!(stderr.contains("--allow-unstable"), "{stderr}");
+    assert_eq!(head_sha(&fixture.repo, "out"), None, "no head is created");
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+    assert_eq!(file_hash(&image), image_bytes, "the refusal writes nothing");
+    assert!(!report_path(&image).exists());
+
+    // --allow-unstable evaluates the gate, publishes the state anyway and
+    // records the override in the history, not only in the terminal.
+    let output = snapshot(&image, &["--allow-unstable"]);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("published despite a failed gate"),
+        "{stderr}"
+    );
+    let head = head_sha(&fixture.repo, "out").expect("--allow-unstable publishes");
+    assert_eq!(
+        git_stdout(&fixture.repo, &["show", &format!("{head}:b.txt")]),
+        "b"
+    );
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+    let message = git_stdout(&fixture.repo, &["log", "-1", "--format=%B", &head]);
+    assert!(
+        message.contains("published despite a failed gate"),
+        "{message}"
+    );
+    assert!(message.contains("freeze was lost"), "{message}");
+}
+
+#[test]
+fn a_nonempty_journal_gate_publishes_nothing() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = tracked_image_with_an_edit(&fixture, "out.img");
+    // An unreplayed transaction: only the kernel can replay it. The verb
+    // refuses the image by default, before any walk; `--allow-unstable` is
+    // the caller's explicit override and records the gate, so it is not the
+    // behavior this test pins.
+    mark_journal_nonempty(&image);
+    let image_bytes = file_hash(&image);
+
+    let output = snapshot(&image, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("journal is not empty"), "{stderr}");
+    assert_eq!(head_sha(&fixture.repo, "out"), None, "no head is created");
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+    assert_eq!(file_hash(&image), image_bytes, "the refusal writes nothing");
+    assert!(!report_path(&image).exists());
+}
+
+#[test]
+fn an_upfront_gate_runs_before_the_repository_checks() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = tracked_image_with_an_edit(&fixture, "out.img");
+    // A repository the run cannot find would fail its own check. The freeze
+    // gate must fire first: the walk it guards reads the image, and a live
+    // image must not be walked at all.
+    fs::remove_dir_all(&fixture.repo).unwrap();
+    mark_mounted(&image);
+
+    let output = snapshot(&image, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("freeze was lost"), "{stderr}");
+    assert!(
+        !stderr.contains("no longer exists"),
+        "the repository checks must not run before the gate: {stderr}"
+    );
+}
+
+#[test]
+fn a_freeze_lost_after_the_build_is_caught_before_the_cas() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = tracked_image_with_an_edit(&fixture, "out.img");
+
+    // The image is frozen when the run opens it, so the up-front gate
+    // passes; the guest then resumes between the build and the CAS. Only
+    // the pre-publish re-read can see it, and the commit must be dropped.
+    let path = image.clone();
+    let mut options = snapshot_options();
+    options.after_build = Some(Box::new(move || mark_mounted(&path)));
+    let outcome = snapshot_lib::snapshot(&image, &options).expect("a gate is a result");
+    assert_eq!(outcome.repos.len(), 1);
+    let snapshot_lib::RepoOutcome::Failed(reason) = &outcome.repos[0].outcome else {
+        panic!("expected a refused publish, got {:?}", outcome.repos[0]);
+    };
+    assert!(reason.contains("freeze was lost"), "{reason}");
+    assert_eq!(outcome.repos[0].gates, vec![snapshot_lib::Gate::FreezeLost]);
+    assert_eq!(head_sha(&fixture.repo, "out"), None, "no head is created");
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+}
+
+#[test]
+fn a_before_publish_refusal_publishes_nothing() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = tracked_image_with_an_edit(&fixture, "out.img");
+
+    // The wrapper's freeze lease is gone at the last moment.
+    let mut options = snapshot_options();
+    options.before_publish = Some(Box::new(|| false));
+    let outcome = snapshot_lib::snapshot(&image, &options).expect("a gate is a result");
+    let snapshot_lib::RepoOutcome::Failed(reason) = &outcome.repos[0].outcome else {
+        panic!("expected a refused publish, got {:?}", outcome.repos[0]);
+    };
+    assert!(reason.contains("before_publish"), "{reason}");
+    assert_eq!(
+        outcome.repos[0].gates,
+        vec![snapshot_lib::Gate::BeforePublish]
+    );
+    assert_eq!(head_sha(&fixture.repo, "out"), None, "no head is created");
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+
+    // --allow-unstable turns the same refusal into a recorded publish.
+    let mut options = snapshot_options();
+    options.allow_unstable = true;
+    options.before_publish = Some(Box::new(|| false));
+    let outcome = snapshot_lib::snapshot(&image, &options).unwrap();
+    let snapshot_lib::RepoOutcome::Published(sha) = &outcome.repos[0].outcome else {
+        panic!("--allow-unstable must publish, got {:?}", outcome.repos[0]);
+    };
+    assert_eq!(head_sha(&fixture.repo, "out"), Some(sha.clone()));
+    assert!(
+        outcome.repos[0]
+            .notes
+            .iter()
+            .any(|note| note.contains("published despite a failed gate")
+                && note.contains("before_publish")),
+        "{:?}",
+        outcome.repos[0].notes
+    );
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+}
+
+#[test]
+fn a_journal_less_image_that_moved_is_unstable_until_allowed() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = tracked_image_with_an_edit(&fixture, "out.img");
+    // No journal means no ordering proof: the stability pass re-reads every
+    // walked inode and compares (ctime, mtime, size, links).
+    make_journal_less(&image);
+
+    // The walk reads "a\n"; the guest writes a longer payload after the
+    // build but before the gate.
+    let first = b"changed while the snapshot read it\n";
+    let path = image.clone();
+    let mut options = snapshot_options();
+    options.after_build = Some(Box::new(move || rewrite_image_file(&path, first)));
+    let outcome = snapshot_lib::snapshot(&image, &options).expect("a gate is a result");
+    let snapshot_lib::RepoOutcome::Failed(reason) = &outcome.repos[0].outcome else {
+        panic!("expected a refused publish, got {:?}", outcome.repos[0]);
+    };
+    assert!(
+        reason.contains("changed while they were being read"),
+        "{reason}"
+    );
+    assert!(reason.contains("/opt/repo/a.txt"), "{reason}");
+    assert_eq!(outcome.repos[0].gates, vec![snapshot_lib::Gate::Unstable]);
+    assert_eq!(
+        outcome.repos[0].changed_paths,
+        vec!["/opt/repo/a.txt".to_owned()]
+    );
+    assert_eq!(head_sha(&fixture.repo, "out"), None, "no head is created");
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+
+    // --allow-unstable publishes the state the walk actually read and
+    // records the gate in the report.
+    let second = b"changed again, even later\n";
+    let path = image.clone();
+    let mut options = snapshot_options();
+    options.allow_unstable = true;
+    options.after_build = Some(Box::new(move || rewrite_image_file(&path, second)));
+    let outcome = snapshot_lib::snapshot(&image, &options).unwrap();
+    let snapshot_lib::RepoOutcome::Published(sha) = &outcome.repos[0].outcome else {
+        panic!("--allow-unstable must publish, got {:?}", outcome.repos[0]);
+    };
+    assert_eq!(head_sha(&fixture.repo, "out"), Some(sha.clone()));
+    assert_eq!(
+        outcome.repos[0].gates,
+        vec![snapshot_lib::Gate::Unstable],
+        "the gate is still reported"
+    );
+    assert!(
+        outcome.repos[0]
+            .notes
+            .iter()
+            .any(|note| note.contains("published despite a failed gate")),
+        "{:?}",
+        outcome.repos[0].notes
+    );
+    // The commit holds what the walk read, not the write that raced it.
+    assert_eq!(
+        git_stdout(&fixture.repo, &["show", &format!("{sha}:a.txt")]),
+        String::from_utf8_lossy(first).trim_end()
+    );
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+}
+
+#[test]
+fn an_errors_flagged_image_warns_but_publishes() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = tracked_image_with_an_edit(&fixture, "out.img");
+    // The kernel flagged an error on the filesystem; it is still readable,
+    // and e2fsck is the remedy, not a refused snapshot.
+    mark_errors_flagged(&image);
+
+    let output = snapshot(&image, &[]);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("filesystem has errors flagged"), "{stderr}");
+    assert!(stderr.contains("e2fsck -f"), "{stderr}");
+    // The warning is a run-level note, so it also reaches the machine
+    // report a wrapper reads.
+    let report = report(&image);
+    assert!(
+        report["notes"]
+            .as_array()
+            .is_some_and(|notes| notes.iter().any(|note| note
+                .as_str()
+                .is_some_and(|note| note.contains("filesystem has errors flagged")))),
+        "{report}"
+    );
+    let head = head_sha(&fixture.repo, "out").expect("the snapshot publishes");
+    assert_eq!(
+        git_stdout(&fixture.repo, &["show", &format!("{head}:b.txt")]),
+        "b"
+    );
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+}
+
+#[test]
+fn drifted_free_counters_do_not_block_a_snapshot() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = tracked_image_with_an_edit(&fixture, "out.img");
+    // A snapshot reads inodes and directory blocks, never the bitmaps, so
+    // counters e2fsck would fix cannot make it refuse a readable image.
+    drift_free_counters(&image);
+
+    let output = snapshot(&image, &[]);
+    assert!(output.status.success(), "{output:?}");
+    let head = head_sha(&fixture.repo, "out").expect("the snapshot publishes");
+    assert_eq!(
+        git_stdout(&fixture.repo, &["show", &format!("{head}:b.txt")]),
+        "b"
+    );
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
+}
+
+#[test]
+fn a_container_image_is_rejected_at_the_cli() {
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = tracked_image_with_an_edit(&fixture, "out.img");
+    // A raw-block writer can plant a container header in the boot block
+    // ext4kit zeroes. The CLI must name the container format instead of
+    // looking for a superblock behind it.
+    for (magic, name) in [(&b"QFI\xfb"[..], "qcow2"), (&b"vhdxfile"[..], "VHD/VHDX")] {
+        let mut bytes = fs::read(&image).unwrap();
+        // Clear the boot block first: a later, shorter magic must not keep
+        // the tail of an earlier, longer one.
+        bytes[..16].fill(0);
+        bytes[..magic.len()].copy_from_slice(magic);
+        fs::write(&image, &bytes).unwrap();
+
+        let output = snapshot(&image, &[]);
+        assert!(!output.status.success(), "{name}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(name), "{name}: {stderr}");
+        assert_eq!(head_sha(&fixture.repo, "out"), None, "no head is created");
+        assert!(pending_refs(&fixture.repo, "out").is_empty());
+    }
+}
+
+/// On Windows a hypervisor that opens the image without read sharing makes
+/// every read fail. The CLI must explain the sharing contract, not just
+/// print a raw `Access is denied`.
+#[cfg(windows)]
+#[test]
+fn an_image_without_read_sharing_is_reported() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    if !git_ready() {
+        return;
+    }
+    let fixture = fixture(&[("a.txt", "a\n")]);
+    let image = tracked_image_with_an_edit(&fixture, "out.img");
+    let _held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&image)
+        .expect("the image opens exclusively");
+
+    let output = snapshot(&image, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("FILE_SHARE_READ"), "{stderr}");
+    assert_eq!(head_sha(&fixture.repo, "out"), None, "no head is created");
+    assert!(pending_refs(&fixture.repo, "out").is_empty());
 }
