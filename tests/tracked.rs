@@ -397,15 +397,16 @@ fn drift_free_counters(image: &Path) {
 /// sidecar and no seam set. Tests adjust one field each.
 fn snapshot_options() -> snapshot_lib::SnapshotOptions {
     snapshot_lib::SnapshotOptions {
-        max_blob_bytes: 1 << 20,
-        max_total_bytes: 1 << 20,
-        unix_time: 1_700_000_000,
+        max_blob_bytes: Some(1 << 20),
+        max_total_bytes: Some(1 << 20),
+        unix_time: Some(1_700_000_000),
         allow_unstable: false,
         ignore_uuid: false,
         crash_recovery_ok: false,
         before_publish: None,
+        events: None,
+        report_path: None,
         after_build: None,
-        dry_run: false,
     }
 }
 
@@ -2298,13 +2299,13 @@ fn a_head_moved_before_the_cas_is_concurrent_and_publishes_nothing() {
     let repo = fixture.repo.clone();
     let moved_to = base.clone();
     let options = snapshot_lib::SnapshotOptions {
-        max_blob_bytes: 1 << 20,
-        max_total_bytes: 1 << 20,
-        unix_time: 1_700_000_000,
+        max_blob_bytes: Some(1 << 20),
+        max_total_bytes: Some(1 << 20),
+        unix_time: Some(1_700_000_000),
         allow_unstable: false,
         ignore_uuid: false,
         crash_recovery_ok: false,
-        before_publish: Some(Box::new(move || {
+        before_publish: Some(std::sync::Arc::new(move || {
             let status = Command::new("git")
                 .arg("-C")
                 .arg(&repo)
@@ -2314,8 +2315,9 @@ fn a_head_moved_before_the_cas_is_concurrent_and_publishes_nothing() {
             assert!(status.success());
             true
         })),
+        events: None,
+        report_path: None,
         after_build: None,
-        dry_run: false,
     };
     let outcome =
         snapshot_lib::snapshot(&image, &options).expect("a race is reported, not an error");
@@ -2324,11 +2326,9 @@ fn a_head_moved_before_the_cas_is_concurrent_and_publishes_nothing() {
         outcome.repos[0].outcome,
         snapshot_lib::RepoOutcome::Concurrent
     );
-    let failure = outcome
-        .failure()
-        .expect("a concurrent repository fails the run")
-        .to_string();
-    assert!(failure.contains("head moved"), "{failure}");
+    assert!(outcome.has_concurrent(), "the race is reported");
+    assert!(outcome.is_retryable(), "a fresh run may win the race");
+    assert!(!outcome.is_complete());
 
     // The mover's value wins; this run wrote no ref of its own.
     assert_eq!(
@@ -2736,7 +2736,7 @@ fn a_freeze_lost_after_the_build_is_caught_before_the_cas() {
     // the pre-publish re-read can see it, and the commit must be dropped.
     let path = image.clone();
     let mut options = snapshot_options();
-    options.after_build = Some(Box::new(move || mark_mounted(&path)));
+    options.after_build = Some(std::sync::Arc::new(move || mark_mounted(&path)));
     let outcome = snapshot_lib::snapshot(&image, &options).expect("a gate is a result");
     assert_eq!(outcome.repos.len(), 1);
     let snapshot_lib::RepoOutcome::Failed(snapshot_lib::RepoFailure::Refused { gates, .. }) =
@@ -2760,7 +2760,7 @@ fn a_before_publish_refusal_publishes_nothing() {
 
     // The wrapper's freeze lease is gone at the last moment.
     let mut options = snapshot_options();
-    options.before_publish = Some(Box::new(|| false));
+    options.before_publish = Some(std::sync::Arc::new(|| false));
     let outcome = snapshot_lib::snapshot(&image, &options).expect("a gate is a result");
     let snapshot_lib::RepoOutcome::Failed(snapshot_lib::RepoFailure::Refused { gates, .. }) =
         &outcome.repos[0].outcome
@@ -2778,7 +2778,7 @@ fn a_before_publish_refusal_publishes_nothing() {
     // --allow-unstable turns the same refusal into a recorded publish.
     let mut options = snapshot_options();
     options.allow_unstable = true;
-    options.before_publish = Some(Box::new(|| false));
+    options.before_publish = Some(std::sync::Arc::new(|| false));
     let outcome = snapshot_lib::snapshot(&image, &options).unwrap();
     let snapshot_lib::RepoOutcome::Published(sha) = &outcome.repos[0].outcome else {
         panic!("--allow-unstable must publish, got {:?}", outcome.repos[0]);
@@ -2812,7 +2812,9 @@ fn a_journal_less_image_that_moved_is_unstable_until_allowed() {
     let first = b"changed while the snapshot read it\n";
     let path = image.clone();
     let mut options = snapshot_options();
-    options.after_build = Some(Box::new(move || rewrite_image_file(&path, first)));
+    options.after_build = Some(std::sync::Arc::new(move || {
+        rewrite_image_file(&path, first)
+    }));
     let outcome = snapshot_lib::snapshot(&image, &options).expect("a gate is a result");
     let snapshot_lib::RepoOutcome::Failed(snapshot_lib::RepoFailure::Refused {
         gates,
@@ -2837,7 +2839,9 @@ fn a_journal_less_image_that_moved_is_unstable_until_allowed() {
     let path = image.clone();
     let mut options = snapshot_options();
     options.allow_unstable = true;
-    options.after_build = Some(Box::new(move || rewrite_image_file(&path, second)));
+    options.after_build = Some(std::sync::Arc::new(move || {
+        rewrite_image_file(&path, second)
+    }));
     let outcome = snapshot_lib::snapshot(&image, &options).unwrap();
     let snapshot_lib::RepoOutcome::Published(sha) = &outcome.repos[0].outcome else {
         panic!("--allow-unstable must publish, got {:?}", outcome.repos[0]);

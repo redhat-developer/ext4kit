@@ -13,7 +13,7 @@ use super::{
     Mapping, MappingKind, canonical_normalized,
     commit::{self, BaseOptions},
     events::{Reporter, Warning},
-    normalize_host_path, relative_to, same_repository,
+    normalize_host_path, refs, relative_to, same_repository,
     sidecar::{self, RepoRecord, Sidecar},
     snapshot::{self, RepoOutcome, SnapshotOptions},
     unix_now,
@@ -21,7 +21,7 @@ use super::{
 use crate::error::{Error, Gate, LeftoverRef};
 use crate::ext4::reader::ImageReader;
 use crate::host::git::{self, Repo};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -316,7 +316,7 @@ pub(crate) fn prepare_tracking(
                         .iter()
                         .any(|record| same_repository(&record.root, &repo.root))
             });
-        if handle.label_in_use(&label)? && !owned_by_old_sidecar {
+        if refs::label_in_use(&handle, &label)? && !owned_by_old_sidecar {
             return Err(Error::TrackingRefused(format!(
                 "label {label} is in use in {}; choose another label",
                 handle.root.display()
@@ -522,10 +522,10 @@ pub struct RetiredTracking {
     /// The snapshot driver's outcome when it ran. `Some` even when a
     /// repository failed and the run was allowed to continue only by
     /// `--discard-unsnapshotted`, so a caller must check
-    /// [`snapshot::SnapshotOutcome::failure`] rather than trust the
-    /// presence of the outcome. `None` when no snapshot ran at all: a
+    /// [`snapshot::SnapshotReport::is_complete`] rather than trust the
+    /// presence of the report. `None` when no snapshot ran at all: a
     /// missing image, no git, or a run-level refusal that was discarded.
-    pub snapshot: Option<snapshot::SnapshotOutcome>,
+    pub snapshot: Option<snapshot::SnapshotReport>,
     /// The refs moved to `previous/<unix-ts>/`, as `(ref, sha)` pairs. A
     /// run without git leaves them in place, so this is empty there.
     pub previous: Vec<(String, String)>,
@@ -599,7 +599,7 @@ pub(crate) fn retire_old_tracking(
     // truncated. `crash_recovery_ok` carries `--replace-mounted` into the
     // gate: a crash with an empty journal is the marker of a dead VM, not
     // a lost freeze.
-    let options = final_snapshot_options(output, flags.replace_mounted)?;
+    let options = final_snapshot_options(flags.replace_mounted);
     let (snapshot, refused) = match snapshot::snapshot(output, &options) {
         Ok(outcome) => {
             // Warn from the outcome, not the pre-pull state: only the run
@@ -706,10 +706,10 @@ pub(crate) fn retire_old_tracking(
 /// a remedy collected at the tail of the message would be detached from the
 /// repository it belongs to when more than one failed.
 ///
-/// [`snapshot::SnapshotOutcome::failure`] aggregates the same facts without
-/// remedies for callers that only need the error, so the per-repository
+/// [`snapshot::SnapshotReport::is_complete`] reports the same facts without
+/// remedies for callers that only need success, so the per-repository
 /// wording is repeated here rather than post-processed.
-fn outcome_failure_reason(outcome: &snapshot::SnapshotOutcome) -> Option<String> {
+fn outcome_failure_reason(outcome: &snapshot::SnapshotReport) -> Option<String> {
     let problems: Vec<String> = outcome
         .repos
         .iter()
@@ -727,7 +727,7 @@ fn outcome_failure_reason(outcome: &snapshot::SnapshotOutcome) -> Option<String>
                 "{}: head moved while the snapshot was being built",
                 report.root
             )),
-            RepoOutcome::Published(_) | RepoOutcome::NoChanges | RepoOutcome::Planned(_) => None,
+            RepoOutcome::Published(_) | RepoOutcome::NoChanges => None,
         })
         .collect();
     if problems.is_empty() {
@@ -758,29 +758,15 @@ fn no_git_refusal() -> Error {
     Error::GitUnavailable
 }
 
-/// The final snapshot's switches: the `snapshot` verb's defaults, with the
-/// image bounding what one run may stream and the crash-recovery override
-/// coming from `--replace-mounted`.
-fn final_snapshot_options(image: &Path, crash_recovery_ok: bool) -> Result<SnapshotOptions> {
-    let image_bytes = fs::metadata(image)
-        .with_context(|| {
-            format!(
-                "cannot read {}: no final snapshot is possible",
-                image.display()
-            )
-        })?
-        .len();
-    Ok(SnapshotOptions {
-        max_blob_bytes: snapshot::DEFAULT_MAX_BLOB_BYTES,
-        max_total_bytes: image_bytes,
-        unix_time: unix_now(),
-        allow_unstable: false,
-        ignore_uuid: false,
+/// The final snapshot's switches: the defaults, with the crash-recovery
+/// override coming from `--replace-mounted`. `SnapshotOptions::default`
+/// already resolves an unspecified total budget from the image and an
+/// unspecified time to now, so create needs neither.
+fn final_snapshot_options(crash_recovery_ok: bool) -> SnapshotOptions {
+    SnapshotOptions {
         crash_recovery_ok,
-        before_publish: None,
-        after_build: None,
-        dry_run: false,
-    })
+        ..SnapshotOptions::default()
+    }
 }
 
 /// Moves the old label's refs to `previous/<unix-ts>/` and returns them
@@ -803,7 +789,7 @@ fn move_label_refs_to_previous(
             continue;
         }
         let repo = Repo::at(&record.root);
-        previous.extend(repo.move_label_refs_to_previous(&sidecar.label, timestamp)?);
+        previous.extend(refs::move_to_previous(&repo, &sidecar.label, timestamp)?);
     }
     Ok(previous)
 }
@@ -979,7 +965,7 @@ pub(crate) fn finish_tracking(
         // repository gets only its own pair: update-ref transactions are
         // atomic, and one that names the same ref twice, or another
         // repository's SHA, fails as a whole and deletes nothing.
-        let reference = format!("refs/ext4kit/{}/base", prepared.label);
+        let reference = refs::base_ref(&prepared.label);
         let leftover_refs = remove_created_base_refs(&outcome.repos, &reference, reporter);
         return Err(Error::TrackingFailed {
             leftover_refs,
@@ -1069,7 +1055,11 @@ mod tests {
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(&repo.root)
-            .args(["for-each-ref", "--format=%(refname)", "refs/ext4kit/"])
+            .args([
+                "for-each-ref",
+                "--format=%(refname)",
+                &refs::namespace_prefix(),
+            ])
             .output()
             .unwrap();
         String::from_utf8(output.stdout).unwrap()
@@ -1325,7 +1315,7 @@ mod tests {
             .unwrap();
         assert!(shown.status.success());
         assert_eq!(shown.stdout, b"changed\n");
-        assert!(!repo.label_in_use("out").unwrap());
+        assert!(!refs::label_in_use(&repo, "out").unwrap());
     }
 
     /// The sidecar of an image whose repository still exists but which maps
@@ -1347,6 +1337,7 @@ mod tests {
         fn report(root: &str, failure: snapshot::RepoFailure) -> snapshot::RepoReport {
             snapshot::RepoReport {
                 root: root.to_owned(),
+                refs: crate::tracked::refs::TrackedRefs::for_label("out"),
                 outcome: RepoOutcome::Failed(failure),
                 notes: Vec::new(),
                 phases: Default::default(),
@@ -1357,7 +1348,8 @@ mod tests {
                 unborn: false,
             }
         }
-        let outcome = snapshot::SnapshotOutcome {
+        let outcome = snapshot::SnapshotReport {
+            label: "out".to_owned(),
             repos: vec![
                 report(
                     "/one",
@@ -1378,6 +1370,8 @@ mod tests {
             gates: Vec::new(),
             uuid_mismatch: None,
             crash_recovered: false,
+            review: Vec::new(),
+            report_warning: None,
             elapsed: Duration::ZERO,
         };
 
@@ -1428,7 +1422,7 @@ mod tests {
         assert!(!error.contains("e2fsck"), "{error}");
         // Failing safe: the sidecar and every ref are exactly as they were.
         assert!(Sidecar::path_for(&output).exists());
-        assert!(repo.label_in_use("out").unwrap());
+        assert!(refs::label_in_use(&repo, "out").unwrap());
         assert!(!refs(&repo).contains("previous/"), "{}", refs(&repo));
     }
 
@@ -1456,7 +1450,7 @@ mod tests {
         )
         .unwrap();
         assert!(!Sidecar::path_for(&output).exists());
-        assert!(!repo.label_in_use("out").unwrap());
+        assert!(!refs::label_in_use(&repo, "out").unwrap());
         assert!(refs(&repo).contains("refs/ext4kit/out/previous/"));
     }
 

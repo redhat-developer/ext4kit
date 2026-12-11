@@ -49,16 +49,22 @@ impl From<crate::ext4::BuilderWarning> for Warning {
     }
 }
 
-/// A host file or directory copied into the image, and the destination
-/// directory inside the image its basename lands in
-/// (`HostPath::new("C:/src", "/work")` imports to `/work/src`).
+/// A host file or directory copied into the image.
 ///
-/// [`HostPath::parse`] reads the CLI's `--add` syntax; the destination of
-/// a bare host path is the image root.
+/// [`HostPath::new`] takes the destination *directory* its basename lands
+/// in (`HostPath::new("C:/src", "/work")` imports to `/work/src`), the
+/// CLI's `--add` semantics. [`HostPath::at`] takes the exact final path
+/// instead (`HostPath::at("C:/src", "/work/data")` imports to
+/// `/work/data`), which is what a wrapper whose own configuration names
+/// the final path needs. [`HostPath::parse`] reads the CLI's `--add`
+/// syntax; the destination of a bare host path is the image root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostPath {
     source: PathBuf,
     target: String,
+    /// Whether `target` is the final image path rather than the directory
+    /// the source basename lands in.
+    exact: bool,
 }
 
 impl HostPath {
@@ -73,6 +79,24 @@ impl HostPath {
         Self {
             source: normalize_verbatim_path(source.into()),
             target: target.into(),
+            exact: false,
+        }
+    }
+
+    /// A host source and the exact image path it lands at, with no
+    /// basename appended.
+    ///
+    /// `HostPath::at("C:/src", "/work/data")` imports the contents of
+    /// `C:/src` at `/work/data`, and `HostPath::at("C:/a.txt",
+    /// "/work/a.txt")` places the file at `/work/a.txt`. Targeting `/`
+    /// has no last component, so it falls back to the source's basename
+    /// at the image root, exactly like [`HostPath::new`]. The target is
+    /// validated and normalized by [`create`] like [`HostPath::new`]'s.
+    pub fn at(source: impl Into<PathBuf>, target: impl Into<String>) -> Self {
+        Self {
+            source: normalize_verbatim_path(source.into()),
+            target: target.into(),
+            exact: true,
         }
     }
 
@@ -92,7 +116,11 @@ impl HostPath {
                 }
                 let source = PathBuf::from(normalize_verbatim_source(source));
                 validate_add_source(&source)?;
-                Ok(Self { source, target })
+                Ok(Self {
+                    source,
+                    target,
+                    exact: false,
+                })
             }
             None => {
                 let source = PathBuf::from(normalize_verbatim_source(spec));
@@ -100,6 +128,7 @@ impl HostPath {
                 Ok(Self {
                     source,
                     target: "/".to_owned(),
+                    exact: false,
                 })
             }
         }
@@ -110,8 +139,9 @@ impl HostPath {
         &self.source
     }
 
-    /// The destination directory inside the image the source's basename
-    /// lands in.
+    /// For [`HostPath::new`] and [`HostPath::parse`], the destination
+    /// directory the source's basename lands in; for [`HostPath::at`],
+    /// the exact final image path.
     pub fn target(&self) -> &str {
         &self.target
     }
@@ -320,11 +350,7 @@ pub struct RetiredReport {
     pub label: String,
     /// The final snapshot of the old image, when one ran. It may have
     /// failed in some repositories; the caller can inspect its outcomes.
-    ///
-    /// This is the tracked layer's outcome today; the snapshot facade
-    /// moves it under `api` in a later step, and this field becomes that
-    /// report then.
-    pub snapshot: Option<crate::tracked::snapshot::SnapshotOutcome>,
+    pub snapshot: Option<crate::tracked::snapshot::SnapshotReport>,
     /// The old refs moved under `previous/<timestamp>/`, as
     /// `(reference, sha)`.
     pub previous: Vec<(String, String)>,
@@ -709,12 +735,31 @@ impl Addition {
         // (and the `PathBuf` a caller stored) usable.
         let source = normalize_verbatim_path(host_path.source.clone());
         validate_add_source(&source)?;
-        let destination = normalize_destination(&host_path.target)?;
-        let name = source
+        let target = normalize_destination(&host_path.target)?;
+        let source_name = source
             .file_name()
             .and_then(|name| name.to_str())
             .expect("additions validate their source name while parsing")
             .to_owned();
+        // An exact target names the final path, so its last component is
+        // the image entry name and its parent the destination directory.
+        // The image root alone carries no name, so the source's basename
+        // lands there, the same as `HostPath::new(source, "/")`.
+        let (destination, name) = if host_path.exact && target != "/" {
+            let (parent, name) = target
+                .rsplit_once('/')
+                .expect("a normalized absolute path that is not / has a separator");
+            (
+                if parent.is_empty() {
+                    "/".to_owned()
+                } else {
+                    parent.to_owned()
+                },
+                name.to_owned(),
+            )
+        } else {
+            (target, source_name)
+        };
         let is_dir = fs::symlink_metadata(&source)
             .map_err(|error| Error::Io {
                 context: format!("cannot inspect add source {}", source.display()),
@@ -1359,6 +1404,24 @@ mod tests {
         // On Unix a leading `\\?\` is an ordinary file name.
         let built = HostPath::new(r"\\?\C:/work/hosts", "/etc");
         assert_eq!(built.source(), Path::new(r"\\?\C:/work/hosts"));
+    }
+
+    #[test]
+    fn at_targets_the_final_path_verbatim() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("src");
+        fs::create_dir(&source).unwrap();
+        // The exact constructor names the final path; the old one names a
+        // destination directory and appends the basename.
+        let exact = Addition::from_host_path(&HostPath::at(&source, "/work/data")).unwrap();
+        assert_eq!(exact.target(), "/work/data");
+        assert_eq!(exact.destination, "/work");
+        assert_eq!(exact.name, "data");
+        let nested = Addition::from_host_path(&HostPath::new(&source, "/work")).unwrap();
+        assert_eq!(nested.target(), "/work/src");
+        // An exact root target falls back to the source's basename.
+        let root = Addition::from_host_path(&HostPath::at(&source, "/")).unwrap();
+        assert_eq!(root.target(), "/src");
     }
 
     #[test]

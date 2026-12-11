@@ -6,8 +6,10 @@
 //! above [`crate::tracked`] and deliberately hold no filesystem format
 //! knowledge of their own.
 //!
-//! [`create`] currently owns the create flow. The snapshot and inspect
-//! entry points join it in a later step.
+//! [`create`] writes an image and records its tracking baseline;
+//! [`snapshot`] and [`plan_snapshot`] append to the tracking chain or plan
+//! it; [`image_state`] and [`tracking_info`] inspect an image without
+//! changing it.
 //!
 //! [`Events`], [`Phase`] and [`Warning`] are defined in
 //! [`crate::tracked::events`], so the tracked layer that discovers the
@@ -16,40 +18,21 @@
 //! the same reason: every layer below builds its refusals where they fire.
 
 pub mod create;
+pub mod inspect;
+pub mod snapshot;
 
 pub use crate::error::{Error, Gate, LeftoverRef, UuidMismatch};
+pub use crate::ext4::reader::ImageState;
 pub use crate::tracked::commit::BudgetExceeded;
 pub use crate::tracked::events::{Events, Phase, Warning};
-pub use crate::tracked::snapshot::RepoFailure;
+pub use crate::tracked::refs::TrackedRefs;
 pub use create::{
     BaseImage, CreateOptions, CreateReport, HostPath, ReplacePolicy, RepoBase, RetiredReport,
     TrackingOptions, TrackingReport, create,
 };
-
-/// The full ref names of one repository's snapshot chain.
-///
-/// Every report that names a repository carries one, so a wrapper never
-/// formats a ref name. The *namespace* is the prefix shared by every
-/// label (`refs/ext4kit`); a *chain* is one label's refs under it
-/// (`<namespace>/<label>/`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrackedRefs {
-    /// The base commit create wrote: `refs/ext4kit/<label>/base`.
-    pub base: String,
-    /// The tip of the snapshot chain: `refs/ext4kit/<label>/head`.
-    pub head: String,
-    /// The whole chain, with its trailing slash, for listing or deleting
-    /// `previous/` and `pending/` with it: `refs/ext4kit/<label>/`.
-    pub chain: String,
-}
-
-impl TrackedRefs {
-    /// The ref names of `label` under the default `refs/ext4kit` namespace.
-    pub(crate) fn for_label(label: &str) -> Self {
-        Self {
-            base: format!("refs/ext4kit/{label}/base"),
-            head: format!("refs/ext4kit/{label}/head"),
-            chain: format!("refs/ext4kit/{label}/"),
-        }
-    }
-}
+pub use inspect::{TrackingInfo, TrackingRepo, image_state, tracking_info};
+pub use snapshot::{
+    DEFAULT_MAX_BLOB_BYTES, PlannedChanges, PublishGate, RepoChanges, RepoFailure, RepoOutcome,
+    RepoPhases, RepoPlan, RepoReport, ReviewCommand, ReviewLine, SnapshotOptions, SnapshotPlan,
+    SnapshotReport, plan_snapshot, report_path, snapshot,
+};

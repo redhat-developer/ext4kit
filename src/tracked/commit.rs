@@ -14,7 +14,7 @@
 use super::{
     Mapping, MappingKind,
     names::{self, NameClass, NameVerdict},
-    relative_to,
+    refs, relative_to,
     scan::{self, EntryKind, MappingScan},
 };
 use crate::ext4::format::{EXT4_EXTENTS_FL, Ext4Inode, S_IFREG};
@@ -51,12 +51,6 @@ fn is_high_risk(path: &str) -> bool {
         || path.starts_with(".github/workflows/")
         || path.starts_with(".husky/")
         || path.starts_with(".vscode/")
-}
-
-/// The base ref of `label`, built in one place so the pre-check and the
-/// write can never disagree.
-fn base_ref(label: &str) -> String {
-    format!("refs/ext4kit/{label}/base")
 }
 
 /// Options for the base-commit run.
@@ -564,7 +558,7 @@ pub fn write_base_refs(
     }
 
     let mut bases = Vec::new();
-    let reference = base_ref(&options.label);
+    let reference = refs::base_ref(&options.label);
     // Refs this run created, with the SHA it wrote: cleanup deletes only
     // an exact match, so it can never remove a ref that moved.
     let mut started: Vec<(String, String)> = Vec::new();
@@ -572,7 +566,7 @@ pub fn write_base_refs(
         let repo = Repo::at(root.as_str());
         // The label may be taken by a ref this run did not create — any
         // case/head/base variant, since the loose-ref backend folds case.
-        match repo.label_in_use(&options.label) {
+        match refs::label_in_use(&repo, &options.label) {
             Ok(false) => {}
             Ok(true) => {
                 return Err(rollback(
@@ -670,7 +664,7 @@ fn write_repo_base(
     let request = CommitRequest {
         parent: parent.clone(),
         eol_reference: parent,
-        reference: base_ref(&options.label),
+        reference: refs::base_ref(&options.label),
         message: format!("base of {} ({})", options.label, mapping_targets(mappings)),
     };
     write_repo_commit(reader, repo, mappings, options, &request, budget, notes)

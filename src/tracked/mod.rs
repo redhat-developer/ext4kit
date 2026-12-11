@@ -12,6 +12,7 @@ pub mod commit;
 pub mod create;
 pub mod events;
 pub mod names;
+pub mod refs;
 pub mod scan;
 pub mod sidecar;
 pub mod snapshot;

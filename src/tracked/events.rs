@@ -6,7 +6,7 @@
 //! module or its callers writes to the terminal: [`Events`] is the only
 //! channel out, and [`Warning`] is the data that flows through it.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{fmt, path::PathBuf, sync::Arc};
 
 /// Where a create or snapshot run is, for a caller that shows progress.
 ///
@@ -127,6 +127,137 @@ pub enum Warning {
     /// A file's extended attribute was skipped because its name or value
     /// cannot be represented in the image.
     UnsupportedXattr { name: String },
+}
+
+/// Renders a warning for a person.
+///
+/// The text states the fact and names no CLI flag: a caller with its own
+/// flags adds the advice next to them. `Display` is the only place the
+/// text lives, so a wrapper that shows warnings needs nothing else.
+impl fmt::Display for Warning {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TrackingUnavailable { image, reason } => write!(
+                formatter,
+                "warning: folder tracking is unavailable for {}: {reason}",
+                image.display()
+            ),
+            Self::StaleReportNotRemoved { path, reason } => write!(
+                formatter,
+                "warning: cannot remove the stale snapshot report {}: {reason}",
+                path.display()
+            ),
+            Self::SizeBelowEstimate {
+                requested_mib,
+                estimate_mib,
+            } => write!(
+                formatter,
+                "warning: the requested size {requested_mib} MiB is below the base image \
+                 estimate of {estimate_mib} MiB"
+            ),
+            Self::PartialRefCleanup { repo, reason } => write!(
+                formatter,
+                "warning: cannot remove the base refs in {repo}: {reason}"
+            ),
+            Self::ImageNotRemoved { image, reason } => write!(
+                formatter,
+                "warning: tracking failed and {} could not be removed: {reason}",
+                image.display()
+            ),
+            Self::ForeignSidecar {
+                image,
+                recorded,
+                found,
+            } => write!(
+                formatter,
+                "warning: the sidecar of {} records image {recorded} but the image is \
+                 {found}; its refs are left alone",
+                image.display()
+            ),
+            Self::GitNotOnPath { image } => write!(
+                formatter,
+                "warning: git is not on PATH; folder tracking is disabled for {}",
+                image.display()
+            ),
+            Self::OverlappingTargets { image } => write!(
+                formatter,
+                "warning: overlapping add targets: folder tracking disabled for {}",
+                image.display()
+            ),
+            Self::OverlappingHostPaths { image } => write!(
+                formatter,
+                "warning: overlapping add host paths in one repository: folder tracking \
+                 disabled for {}",
+                image.display()
+            ),
+            Self::MappingNotInRepository { source } => write!(
+                formatter,
+                "note: {} is not inside a git repository; this mapping is not tracked",
+                source.display()
+            ),
+            Self::MappingOutsideRepository { source, repository } => write!(
+                formatter,
+                "note: cannot place {} under its repository {}; this mapping is not tracked",
+                source.display(),
+                repository.display()
+            ),
+            Self::DirtyAtCreate { repo } => write!(
+                formatter,
+                "warning: uncommitted changes in {repo} are part of the baseline. \
+                 Commit or stash them before applying a snapshot: cherry-pick \
+                 refuses to overwrite local changes, and agent edits to files that \
+                 are untracked now need `git apply`. Commit first for the smoothest \
+                 review."
+            ),
+            Self::ArtifactDirectoryNotIgnored { directory, .. } => write!(
+                formatter,
+                "note: {directory}/ is neither ignored nor tracked; it will appear \
+                 in every snapshot diff — consider adding it to .gitignore"
+            ),
+            Self::FinalSnapshotWithoutFreeze { image } => write!(
+                formatter,
+                "warning: the final snapshot of {} ran without a freeze guarantee; \
+                 use it only for a VM that crashed, was killed, or will never resume",
+                image.display()
+            ),
+            Self::FinalSnapshotFailed { image, reason } => write!(
+                formatter,
+                "warning: the final snapshot of {} did not publish in every repository: \
+                 {reason}",
+                image.display()
+            ),
+            Self::FinalSnapshotNotTaken { image, reason } => write!(
+                formatter,
+                "warning: could not take a final snapshot of {}: {reason}",
+                image.display()
+            ),
+            Self::DiscardingUnsnapshotted { image } => write!(
+                formatter,
+                "note: unsnapshotted changes in {} are being discarded",
+                image.display()
+            ),
+            Self::RepositoryMissing { root, label } => write!(
+                formatter,
+                "note: the repository {root} of {label} no longer exists; its previous \
+                 refs cannot be moved"
+            ),
+            Self::RefsLeftInPlace { image, label } => write!(
+                formatter,
+                "warning: git is not on PATH; the previous tracking refs of {} were \
+                 left in place under {}",
+                image.display(),
+                crate::tracked::refs::TrackedRefs::for_label(label).chain
+            ),
+            Self::SparseFallback { path, reason } => write!(
+                formatter,
+                "warning: could not mark {} sparse ({reason}); creating it dense is slower",
+                path.display()
+            ),
+            Self::UnsupportedXattr { name } => {
+                write!(formatter, "warning: skipping unsupported xattr {name:?}")
+            }
+        }
+    }
 }
 
 /// Collects warnings for the report and forwards them to the caller's

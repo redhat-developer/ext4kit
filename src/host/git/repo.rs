@@ -206,69 +206,6 @@ impl Repo {
         Ok(paths)
     }
 
-    /// Whether any `refs/ext4kit/<label>/{base,head}` exists, compared
-    /// case-insensitively: the loose-ref backend inherits NTFS and APFS
-    /// case insensitivity, so `Out` and `out` collide even though labels
-    /// are lower-cased when written.
-    pub fn label_in_use(&self, label: &str) -> Result<bool> {
-        let output = ensure_success(
-            run(
-                &self.root,
-                &["for-each-ref", "--format=%(refname)", "refs/ext4kit/"],
-            )?,
-            "cannot list refs/ext4kit",
-            &self.root,
-        )?;
-        let wanted_base = format!("refs/ext4kit/{label}/base");
-        let wanted_head = format!("refs/ext4kit/{label}/head");
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .any(|name| {
-                name.eq_ignore_ascii_case(&wanted_base) || name.eq_ignore_ascii_case(&wanted_head)
-            }))
-    }
-
-    /// Moves the label's `base` and `head` refs to
-    /// `refs/ext4kit/<label>/previous/<timestamp>/` in one transaction and
-    /// returns the moved `(ref, sha)` pairs. These refs have no reflog
-    /// (nothing outside heads, remotes and notes does), so the move is the
-    /// only recovery path for unapplied agent work — two re-creates within
-    /// one second therefore land in distinct generations: the first free
-    /// timestamp at or after the given one is used, and the refs are
-    /// `create`d so a race that slips through fails loudly instead of
-    /// overwriting a generation.
-    pub fn move_label_refs_to_previous(
-        &self,
-        label: &str,
-        timestamp: u64,
-    ) -> Result<Vec<(String, String)>> {
-        let mut timestamp = timestamp;
-        while ["base", "head"].iter().any(|name| {
-            self.rev_parse_optional(&format!("refs/ext4kit/{label}/previous/{timestamp}/{name}"))
-                .is_ok_and(|sha| sha.is_some())
-        }) {
-            timestamp += 1;
-        }
-        let mut moved = Vec::new();
-        let mut commands = String::new();
-        for name in ["base", "head"] {
-            let from = format!("refs/ext4kit/{label}/{name}");
-            let Some(sha) = self.rev_parse_optional(&from)? else {
-                continue;
-            };
-            let to = format!("refs/ext4kit/{label}/previous/{timestamp}/{name}");
-            commands.push_str(&format!("create {to} {sha}\n"));
-            commands.push_str(&format!("delete {from}\n"));
-            moved.push((to, sha));
-        }
-        if commands.is_empty() {
-            return Ok(moved);
-        }
-        self.update_ref_stdin(&commands)?;
-        Ok(moved)
-    }
-
     /// Applies one `git update-ref --stdin` transaction.
     pub fn update_ref_stdin(&self, commands: &str) -> Result<()> {
         let mut child = git_command(&self.root, &["update-ref", "--stdin"])
@@ -710,54 +647,6 @@ mod tests {
         fs::write(directory.path().join("-dist/a.txt"), "changed\n").unwrap();
         let dirty = repo.dirty_paths(&["-dist".to_owned()]).unwrap();
         assert_eq!(dirty, vec!["-dist/a.txt".to_owned()]);
-    }
-
-    #[test]
-    fn labels_are_checked_case_insensitively_and_refs_move_to_previous() {
-        let Some((_directory, repo)) = repo_fixture(&[("a.txt", "a\n")]) else {
-            return;
-        };
-        let parent = repo.head_commit().unwrap().unwrap();
-        let mut fast_import = FastImport::spawn(&repo.root).unwrap();
-        fast_import
-            .begin_commit("refs/ext4kit/out/base", Some(&parent), "base", 1)
-            .unwrap();
-        fast_import.finish().unwrap();
-        assert!(repo.label_in_use("out").unwrap());
-        assert!(repo.label_in_use("OUT").unwrap());
-        assert!(!repo.label_in_use("other").unwrap());
-
-        let moved = repo
-            .move_label_refs_to_previous("out", 1_700_000_000)
-            .unwrap();
-        assert_eq!(moved.len(), 1);
-        assert_eq!(moved[0].0, "refs/ext4kit/out/previous/1700000000/base");
-        assert!(!repo.label_in_use("out").unwrap());
-        assert_eq!(
-            repo.rev_parse_optional("refs/ext4kit/out/previous/1700000000/base")
-                .unwrap()
-                .as_deref(),
-            Some(moved[0].1.as_str())
-        );
-
-        // A second generation inside the same second must not overwrite
-        // the first: it lands in the next timestamp instead.
-        let mut fast_import = FastImport::spawn(&repo.root).unwrap();
-        fast_import
-            .begin_commit("refs/ext4kit/out/base", Some(&parent), "again", 1)
-            .unwrap();
-        fast_import.finish().unwrap();
-        let again = repo
-            .move_label_refs_to_previous("out", 1_700_000_000)
-            .unwrap();
-        assert_eq!(again.len(), 1);
-        assert_eq!(again[0].0, "refs/ext4kit/out/previous/1700000001/base");
-        assert!(
-            repo.rev_parse_optional("refs/ext4kit/out/previous/1700000000/base")
-                .unwrap()
-                .is_some(),
-            "the first generation survives"
-        );
     }
 
     #[test]

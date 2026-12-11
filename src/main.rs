@@ -2,19 +2,12 @@ use clap::{Args, Parser, Subcommand};
 use ext4kit::{
     api::{
         self, BaseImage, CreateOptions, CreateReport, Error, Events, Gate, HostPath, Phase,
-        ReplacePolicy, TrackingOptions, Warning,
+        PlannedChanges, ReplacePolicy, RepoChanges, RepoFailure, RepoOutcome, ReviewCommand,
+        ReviewLine, SnapshotOptions, SnapshotReport, TrackingOptions, Warning,
     },
     ext4::Ext4ImageBuilder,
     host::HostTree,
-    tracked::{
-        names,
-        sidecar::Sidecar,
-        snapshot::{
-            self, PlannedChanges, RepoChanges, RepoFailure, RepoOutcome, RepoReport,
-            SnapshotOptions,
-        },
-        unix_now,
-    },
+    tracked::names,
     vfs::edit::{EntryAttributes, PathTest},
 };
 use std::{
@@ -134,7 +127,7 @@ enum Command {
         #[arg(
             long,
             value_name = "MIB",
-            default_value_t = snapshot::DEFAULT_MAX_BLOB_BYTES / (1024 * 1024)
+            default_value_t = api::DEFAULT_MAX_BLOB_BYTES / (1024 * 1024)
         )]
         max_blob_size: u64,
 
@@ -607,43 +600,16 @@ fn render_create_report(report: &CreateReport, verbose: bool) {
     }
 }
 
-/// Renders one library warning; the text and the flag advice live here,
-/// next to the flags they describe, not in the library.
+/// Renders one library warning, adding the flag advice that is this
+/// binary's to give. Every other variant is the library's `Display` text,
+/// which names no flag.
 fn render_warning(warning: &Warning) -> String {
     match warning {
-        Warning::TrackingUnavailable { image, reason } => format!(
-            "warning: folder tracking is unavailable for {}: {reason}",
-            image.display()
-        ),
-        Warning::StaleReportNotRemoved { path, reason } => format!(
-            "warning: cannot remove the stale snapshot report {}: {reason}",
-            path.display()
-        ),
         Warning::SizeBelowEstimate {
             requested_mib,
             estimate_mib,
         } => format!(
             "warning: --size {requested_mib} is below the base image estimate of {estimate_mib} MiB"
-        ),
-        Warning::PartialRefCleanup { repo, reason } => {
-            format!("warning: cannot remove the base refs in {repo}: {reason}")
-        }
-        Warning::ImageNotRemoved { image, reason } => format!(
-            "warning: tracking failed and {} could not be removed: {reason}",
-            image.display()
-        ),
-        Warning::ForeignSidecar {
-            image,
-            recorded,
-            found,
-        } => format!(
-            "warning: the sidecar of {} records image {recorded} but the image is \
-             {found}; its refs are left alone",
-            image.display()
-        ),
-        Warning::GitNotOnPath { image } => format!(
-            "warning: git is not on PATH; folder tracking is disabled for {}",
-            image.display()
         ),
         Warning::OverlappingTargets { image } => format!(
             "warning: overlapping --add targets: folder tracking disabled for {}",
@@ -654,60 +620,12 @@ fn render_warning(warning: &Warning) -> String {
              disabled for {}",
             image.display()
         ),
-        Warning::MappingNotInRepository { source } => format!(
-            "note: {} is not inside a git repository; this mapping is not tracked",
-            source.display()
-        ),
-        Warning::MappingOutsideRepository { source, repository } => format!(
-            "note: cannot place {} under its repository {}; this mapping is not tracked",
-            source.display(),
-            repository.display()
-        ),
-        Warning::DirtyAtCreate { repo } => format!(
-            "warning: uncommitted changes in {repo} are part of the baseline. \
-             Commit or stash them before applying a snapshot: cherry-pick \
-             refuses to overwrite local changes, and agent edits to files that \
-             are untracked now need `git apply`. Commit first for the smoothest \
-             review."
-        ),
-        Warning::ArtifactDirectoryNotIgnored { directory, .. } => format!(
-            "note: {directory}/ is neither ignored nor tracked; it will appear \
-             in every snapshot diff — consider adding it to .gitignore"
-        ),
-        Warning::FinalSnapshotWithoutFreeze { image } => format!(
-            "warning: --replace-mounted: the final snapshot of {} ran without \
-             a freeze guarantee; use it only for a VM that crashed, was \
-             killed, or will never resume",
-            image.display()
-        ),
-        Warning::FinalSnapshotFailed { image, reason } => format!(
-            "warning: the final snapshot of {} did not publish in every repository: {reason}",
-            image.display()
-        ),
-        Warning::FinalSnapshotNotTaken { image, reason } => format!(
-            "warning: could not take a final snapshot of {}: {reason}",
-            image.display()
-        ),
-        Warning::DiscardingUnsnapshotted { image } => format!(
-            "note: unsnapshotted changes in {} are being discarded",
-            image.display()
-        ),
-        Warning::RepositoryMissing { root, label } => format!(
-            "note: the repository {root} of {label} no longer exists; its previous \
-             refs cannot be moved"
-        ),
-        Warning::RefsLeftInPlace { image, label } => format!(
-            "warning: git is not on PATH; the previous tracking refs of {} were \
-             left in place under refs/ext4kit/{label}/",
-            image.display()
-        ),
-        Warning::SparseFallback { path, reason } => format!(
-            "warning: could not mark {} sparse ({reason}); creating it dense is slower",
-            path.display()
-        ),
-        Warning::UnsupportedXattr { name } => {
-            format!("warning: skipping unsupported xattr {name:?}")
+        Warning::FinalSnapshotWithoutFreeze { .. } => {
+            warning
+                .to_string()
+                .replacen("warning: ", "warning: --replace-mounted: ", 1)
         }
+        _ => warning.to_string(),
     }
 }
 
@@ -732,112 +650,169 @@ fn run_snapshot(
     dry_run: bool,
 ) -> anyhow::Result<ExitCode> {
     const MIB: u64 = 1024 * 1024;
-    // The image bounds what one run may stream, so a sparse or crafted file
-    // cannot turn a snapshot into an unbounded copy.
-    let image_bytes = fs::metadata(image)
-        .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", image.display()))?
-        .len();
-    // The sidecar is read before the run, not after: the label names the refs
-    // the footer prints, and a footer that cannot be printed must not fail a
-    // snapshot that already published.
-    let sidecar = Sidecar::load(image)?;
     let options = SnapshotOptions {
-        max_blob_bytes: max_blob_size_mib.saturating_mul(MIB),
-        max_total_bytes: max_total_size_mib
-            .map(|mib| mib.saturating_mul(MIB))
-            .unwrap_or(image_bytes),
-        unix_time: unix_now(),
+        max_blob_bytes: Some(max_blob_size_mib.saturating_mul(MIB)),
+        max_total_bytes: max_total_size_mib.map(|mib| mib.saturating_mul(MIB)),
+        unix_time: None,
         allow_unstable,
         ignore_uuid,
         // Only a re-create of a crashed VM takes a final snapshot of a
         // needs_recovery image; the standalone verb never asserts that.
         crash_recovery_ok: false,
         before_publish: None,
+        events: None,
+        // A dry run writes neither the report nor anything else: it is a
+        // pure read, so it must not clobber the previous run's report.
+        report_path: (!dry_run).then(|| api::report_path(image)),
         after_build: None,
-        dry_run,
     };
-    let outcome = snapshot::snapshot(image, &options)
+    if dry_run {
+        return run_plan(image, &options, verbose);
+    }
+
+    let report = api::snapshot(image, &options)
         .map_err(|error| anyhow::anyhow!(describe_snapshot_error(&error)))?;
     // The JSON report is for the wrapper, not the person reading the
     // terminal: a run that published has already done its work, so a
     // report that cannot be written is a warning, never a failed snapshot.
-    // A dry run writes neither the report nor anything else: it is a pure
-    // read, so it must not clobber the previous run's report.
-    let report_path = snapshot::report::path_for(image);
-    if !dry_run && let Err(error) = snapshot::report::write(image, &sidecar, &outcome) {
-        eprintln!("warning: cannot write {}: {error:#}", report_path.display());
+    if let Some(warning) = &report.report_warning {
+        eprintln!("warning: {warning}");
     }
 
-    let mut published: Vec<(&RepoReport, &str)> = Vec::new();
-    for report in &outcome.repos {
-        match &report.outcome {
+    let report_path = api::report_path(image);
+    for repo in &report.repos {
+        match &repo.outcome {
             RepoOutcome::Published(sha) => {
-                println!("published {sha} in {}", report.root);
-                print_changes(&report.changes, &report_path);
-                published.push((report, sha.as_str()));
+                println!("published {sha} in {}", repo.root);
+                print_changes(&repo.changes, &report_path);
             }
-            RepoOutcome::NoChanges => println!("no changes in {}", report.root),
-            RepoOutcome::Planned(changes) => {
-                print_planned(&report.root, changes, options.max_blob_bytes)
-            }
+            RepoOutcome::NoChanges => println!("no changes in {}", repo.root),
             RepoOutcome::Concurrent => eprintln!(
                 "concurrent: {} (head moved while the snapshot was built; nothing was published)",
-                report.root
+                repo.root
             ),
             RepoOutcome::Failed(failure) => {
-                eprintln!(
-                    "failed: {}: {}",
-                    report.root,
-                    describe_repo_failure(failure)
-                );
+                eprintln!("failed: {}: {}", repo.root, describe_repo_failure(failure));
             }
         }
     }
     // An allow-unstable run records the up-front gates here and in every
     // commit message; the per-repository notes already carry the late ones.
-    let gate_verb = if dry_run {
-        "would proceed"
-    } else {
-        "published"
-    };
-    for gate in &outcome.gates {
+    for gate in &report.gates {
         eprintln!(
-            "warning: {gate_verb} despite a failed gate: {gate}; {}",
+            "warning: published despite a failed gate: {gate}; {}",
             gate.remedy()
         );
     }
-    for note in &outcome.notes {
+    for note in &report.notes {
         eprintln!("note: {note}");
     }
-    for report in &outcome.repos {
-        for note in &report.notes {
-            eprintln!("note: {}: {note}", report.root);
+    for repo in &report.repos {
+        for note in &repo.notes {
+            eprintln!("note: {}: {note}", repo.root);
         }
     }
     if verbose {
-        for report in &outcome.repos {
+        for repo in &report.repos {
             eprintln!(
                 "{}: scan {:.1}s, stream {:.1}s, publish {:.1}s",
-                report.root,
-                report.phases.scan.as_secs_f32(),
-                report.phases.stream.as_secs_f32(),
-                report.phases.publish.as_secs_f32()
+                repo.root,
+                repo.phases.scan.as_secs_f32(),
+                repo.phases.stream.as_secs_f32(),
+                repo.phases.publish.as_secs_f32()
             );
         }
+        eprintln!("snapshot finished in {:.1}s", report.elapsed.as_secs_f32());
+    }
+    print_review(&report.label, &report.review);
+
+    if report.is_complete() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Err(anyhow::anyhow!(describe_incomplete(&report)))
+    }
+}
+
+/// Runs the CLI's dry run: every repository is planned and printed, and
+/// nothing is written.
+fn run_plan(image: &Path, options: &SnapshotOptions, verbose: bool) -> anyhow::Result<ExitCode> {
+    let plan = api::plan_snapshot(image, options)
+        .map_err(|error| anyhow::anyhow!(describe_snapshot_error(&error)))?;
+    let mut failures = Vec::new();
+    for repo in &plan.repos {
+        match &repo.failure {
+            Some(failure) => {
+                eprintln!("failed: {}: {}", repo.root, describe_repo_failure(failure));
+                failures.push(format!("{}: {failure}", repo.root));
+            }
+            None => print_planned(
+                &repo.root,
+                &repo.changes,
+                options
+                    .max_blob_bytes
+                    .unwrap_or(api::DEFAULT_MAX_BLOB_BYTES),
+            ),
+        }
+    }
+    for gate in &plan.gates {
         eprintln!(
-            "{} finished in {:.1}s",
-            if dry_run { "dry run" } else { "snapshot" },
-            outcome.elapsed.as_secs_f32()
+            "warning: would proceed despite a failed gate: {gate}; {}",
+            gate.remedy()
         );
     }
-    if !published.is_empty() {
-        print_snapshot_footer(&sidecar, &published);
+    for note in &plan.notes {
+        eprintln!("note: {note}");
     }
+    for repo in &plan.repos {
+        for note in &repo.notes {
+            eprintln!("note: {}: {note}", repo.root);
+        }
+    }
+    if verbose {
+        for repo in &plan.repos {
+            eprintln!(
+                "{}: scan {:.1}s, stream {:.1}s, publish {:.1}s",
+                repo.root,
+                repo.phases.scan.as_secs_f32(),
+                repo.phases.stream.as_secs_f32(),
+                repo.phases.publish.as_secs_f32()
+            );
+        }
+        eprintln!("dry run finished in {:.1}s", plan.elapsed.as_secs_f32());
+    }
+    if failures.is_empty() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Err(anyhow::anyhow!(
+            "{} of {} repositories could not be planned: {}",
+            failures.len(),
+            plan.repos.len(),
+            failures.join("; ")
+        ))
+    }
+}
 
-    match outcome.failure() {
-        Some(error) => Err(error),
-        None => Ok(ExitCode::SUCCESS),
-    }
+/// The error a run that did not finish every repository returns. The
+/// per-repository lines were already printed, so this only aggregates them.
+fn describe_incomplete(report: &SnapshotReport) -> String {
+    let problems: Vec<String> = report
+        .repos
+        .iter()
+        .filter_map(|repo| match &repo.outcome {
+            RepoOutcome::Failed(failure) => Some(format!("{}: {failure}", repo.root)),
+            RepoOutcome::Concurrent => Some(format!(
+                "{}: head moved while the snapshot was being built",
+                repo.root
+            )),
+            RepoOutcome::Published(_) | RepoOutcome::NoChanges => None,
+        })
+        .collect();
+    format!(
+        "{} of {} repositories did not snapshot: {}",
+        problems.len(),
+        report.repos.len(),
+        problems.join("; ")
+    )
 }
 
 /// Prints the paths a published snapshot added, modified and deleted.
@@ -993,97 +968,27 @@ fn footer_note(text: &str) {
 
 /// Prints the git commands that review and apply the published snapshots.
 ///
-/// Every command names its repository with `-C`, so the lines run from any
-/// directory and from either shell. The refs live only in the clone, which
-/// is why cleanup is a note rather than a command.
-fn print_snapshot_footer(sidecar: &Sidecar, published: &[(&RepoReport, &str)]) {
-    let label = &sidecar.label;
-    for (report, sha) in published {
-        let root = &report.root;
-        // Restrict `apply` to the mapped subtrees, so reviewing an image never
-        // rewrites paths outside what --add imported. (`cherry-pick` above is
-        // bounded the same way: the commit carries every unmapped HEAD path
-        // forward unchanged, so its diff touches only mapped paths.) A
-        // repository-root mapping covers the whole tree, so any such mapping —
-        // root alone or mixed with subtrees — leaves the diff unrestricted;
-        // restricting it to the subtree mappings would silently drop the
-        // root-mapped changes.
-        let mut paths: Vec<String> = sidecar
-            .mappings
-            .iter()
-            .filter(|mapping| mapping.repo.as_deref() == Some(root.as_str()))
-            .map(|mapping| mapping.repo_path(""))
-            .collect();
-        let restriction = if paths.is_empty() || paths.iter().any(|path| path.is_empty()) {
-            String::new()
-        } else {
-            // Two mappings can name the same subtree; one pathspec suffices.
-            paths.sort();
-            paths.dedup();
-            // `:(literal)` keeps a directory whose name holds pathspec magic
-            // (`*`, `?`, `[`, or a leading `:`) from matching more than it.
-            let quoted: Vec<String> = paths
-                .iter()
-                .map(|path| format!("\":(literal){path}\""))
-                .collect();
-            format!(" -- {}", quoted.join(" "))
-        };
-        println!("  git -C \"{root}\" show --stat {sha}");
-        println!("  git -C \"{root}\" diff refs/ext4kit/{label}/base refs/ext4kit/{label}/head");
-        // `cherry-pick` needs a HEAD. A repository that was unborn at
-        // create has none, so the diff/apply route below is the only way
-        // to turn its snapshot into the working tree.
-        if !report.unborn {
-            println!("  git -C \"{root}\" cherry-pick {sha}");
-        } else {
-            footer_note(&format!(
-                "note: {root} had no commits at create, so there is no HEAD to cherry-pick \
-                 onto; use the diff/apply command below"
-            ));
-        }
-        // `--binary` carries the blobs of binary files: without it `git diff`
-        // writes "Binary files differ" and the piped `git apply -3` cannot
-        // reconstruct them, so an image holding any binary asset would not
-        // apply.
-        // `~1` rather than `^`: cmd.exe reads a caret as its escape character,
-        // so `sha^ sha` would not be copy-pasteable there.
-        println!(
-            "  git -C \"{root}\" diff --binary {sha}~1 {sha}{restriction} \
-             | git -C \"{root}\" apply -3"
-        );
-        // A repository dirty at create already has local changes, which
-        // cherry-pick refuses to overwrite; files untracked at create need
-        // the plain (non-3-way) apply route.
-        let dirty = sidecar
-            .repos
-            .iter()
-            .find(|record| record.root == *root)
-            .is_some_and(|record| record.dirty_at_create);
-        if dirty {
-            // An unborn repository has no cherry-pick line to warn about,
-            // so the note only names the route that is actually printed.
-            let cherry_pick = if report.unborn {
-                String::new()
-            } else {
-                " Commit or stash them before `git cherry-pick`, which refuses to \
-                 overwrite local changes."
-                    .to_owned()
-            };
-            footer_note(&format!(
-                "note: {root} had uncommitted changes at create.{cherry_pick} For files \
-                 that were untracked at create and are still uncommitted, apply without \
-                 `-3`:"
-            ));
-            println!(
-                "  git -C \"{root}\" diff --binary {sha}~1 {sha}{restriction} \
-                 | git -C \"{root}\" apply"
-            );
+/// The commands come from the report, so the library owns their shape and
+/// the CLI only renders them. Every command names its repository with
+/// `-C`, so the lines run from any directory and from either shell.
+fn print_review(label: &str, review: &[ReviewCommand]) {
+    for command in review {
+        for line in &command.lines {
+            match line {
+                ReviewLine::Command(text) => println!("  {text}"),
+                ReviewLine::Note(text) => footer_note(text),
+            }
         }
     }
-    println!(
-        "Cleanup: the per-run scratch refs under refs/ext4kit/{label}/pending/ are already \
-         removed; refs/ext4kit/ is local to this clone, so git neither fetches nor pushes it."
-    );
+    if !review.is_empty() {
+        let refs = api::TrackedRefs::for_label(label);
+        println!(
+            "Cleanup: the per-run scratch refs under {} are already \
+             removed; {} is local to this clone, so git neither fetches nor pushes it.",
+            refs.pending_prefix(),
+            refs.chain
+        );
+    }
 }
 
 /// Runs one `edit` action on `image`.  `cat` and `test` open the image
@@ -1388,12 +1293,10 @@ mod tests {
 
         let warnings = warning_fixtures();
         for warning in &warnings {
-            // A Warning carries no display text of its own: the library
-            // hands the CLI data, and the CLI renders it below. Checking
-            // the fields covers the values the library produces (paths,
-            // reasons) without treating the CLI's own flag advice as a
-            // violation.
+            // The library's own text names no flag; the CLI's renderer adds
+            // the few it owns.
             assert_names_no_flag(&format!("{warning:?}"));
+            assert_names_no_flag(&warning.to_string());
         }
     }
 
