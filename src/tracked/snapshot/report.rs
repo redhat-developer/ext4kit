@@ -10,7 +10,10 @@
 //! disagree, and a write failure is the caller's warning rather than a
 //! failed snapshot.
 
-use super::{Gate, PlannedChanges, RepoChanges, RepoOutcome, RepoReport, SnapshotOutcome};
+use super::{
+    Gate, PlannedChanges, RepoChanges, RepoFailure, RepoOutcome, RepoReport, SnapshotOutcome,
+};
+
 use crate::tracked::commit::{NoteCategory, NoteSummary};
 use crate::tracked::sidecar::Sidecar;
 use anyhow::{Context, Result, anyhow};
@@ -114,7 +117,7 @@ fn repo(report: &RepoReport, sidecar: &Sidecar) -> Value {
         RepoOutcome::Published(sha) => ("published", Some(sha.clone()), None, None),
         RepoOutcome::NoChanges => ("no_changes", None, None, None),
         RepoOutcome::Concurrent => ("concurrent", None, None, None),
-        RepoOutcome::Failed(reason) => ("failed", None, Some(reason.clone()), None),
+        RepoOutcome::Failed(reason) => ("failed", None, Some(failure_text(reason)), None),
         RepoOutcome::Planned(changes) => ("planned", None, None, Some(planned(changes))),
     };
     let mut value = json!({
@@ -143,6 +146,18 @@ fn repo(report: &RepoReport, sidecar: &Sidecar) -> Value {
         value["plan"] = plan;
     }
     value
+}
+
+/// The report's reason text for a failed repository: the fact plus the
+/// guest-side remedy for every gate the refusal fired.
+fn failure_text(failure: &RepoFailure) -> String {
+    let mut text = failure.to_string();
+    let remedies = failure.remedies();
+    if !remedies.is_empty() {
+        text.push_str("; ");
+        text.push_str(&remedies.join("; "));
+    }
+    text
 }
 
 /// The plan a dry run reported, in walk order.
@@ -216,6 +231,7 @@ fn gates(gates: &[Gate]) -> Value {
                 json!({
                     "gate": slug(*gate),
                     "message": gate.to_string(),
+                    "remedy": gate.remedy(),
                 })
             })
             .collect(),
@@ -324,6 +340,7 @@ mod tests {
         assert_eq!(repo["unborn"], false);
         assert_eq!(repo["dirty_at_create"], true);
         assert_eq!(repo["gates"][0]["gate"], "unstable");
+        assert_eq!(repo["gates"][0]["remedy"], Gate::Unstable.remedy());
         assert_eq!(repo["changes"]["included"], 1);
         assert_eq!(repo["changes"]["deleted"], 1);
         assert_eq!(repo["changes"]["deleted_paths"][0], "old.txt");
@@ -354,6 +371,21 @@ mod tests {
             Value::String("/gone".to_owned())
         );
         assert_eq!(value["elapsed_seconds"], 1.5);
+    }
+
+    #[test]
+    fn a_failed_repo_reason_carries_the_gate_remedies() {
+        let failure = RepoFailure::Refused {
+            gates: vec![Gate::Unstable],
+            changed_paths: vec!["/src/a.txt".to_owned()],
+        };
+        let text = failure_text(&failure);
+        assert!(
+            text.contains("paths changed while they were being read"),
+            "{text}"
+        );
+        assert!(text.contains(Gate::Unstable.remedy()), "{text}");
+        assert!(text.contains("/src/a.txt"), "{text}");
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! mix-ups — not against the agent, who can rewrite `s_uuid`.
 
 use super::{Mapping, MappingKind};
-use anyhow::{Result, anyhow, bail};
+use crate::error::Error;
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -55,32 +56,45 @@ impl Sidecar {
         PathBuf::from(name)
     }
 
-    /// Reads the sidecar for `image`. A missing file is a specific error
-    /// naming the cases that produce it; a `version` above this tool's is
-    /// a hard error; unknown fields are ignored.
-    pub fn load(image: &Path) -> Result<Self> {
+    /// Reads the sidecar for `image`. A missing file is
+    /// [`Error::NotFound`] naming what its absence means; a malformed or
+    /// future-version file is [`Error::InvalidInput`]; unknown fields are
+    /// ignored.
+    pub fn load(image: &Path) -> Result<Self, Error> {
         let path = Self::path_for(image);
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!(
-                "no tracked folders recorded for {}: images created without --add, \
-                 by an older ext4kit, or with overlapping --add targets cannot be \
-                 snapshotted",
-                image.display()
-            ),
-            Err(error) => bail!("cannot read {path:?}: {error}"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::NotFound(format!(
+                    "no tracked folders recorded for {}: images created without a \
+                     tracked folder, by an older ext4kit, or with overlapping \
+                     destinations cannot be snapshotted",
+                    image.display()
+                )));
+            }
+            Err(error) => {
+                return Err(Error::Io {
+                    context: format!("cannot read {}", path.display()),
+                    source: error,
+                });
+            }
         };
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|error| anyhow!("{path:?} is not a valid sidecar: {error}"))?;
+        let value: Value = serde_json::from_str(&text).map_err(|error| {
+            Error::InvalidInput(format!(
+                "{} is not a valid sidecar: {error}",
+                path.display()
+            ))
+        })?;
         let version = value
             .get("version")
             .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("{path:?} has no version"))?;
+            .ok_or_else(|| Error::InvalidInput(format!("{} has no version", path.display())))?;
         if version > VERSION {
-            bail!(
-                "{path:?} was written by a newer ext4kit (sidecar version {version}); \
-                 upgrade ext4kit to snapshot it"
-            );
+            return Err(Error::InvalidInput(format!(
+                "{} was written by a newer ext4kit (sidecar version {version}); \
+                 upgrade ext4kit to snapshot it",
+                path.display()
+            )));
         }
         Ok(Self::from_value(&value))
     }
@@ -228,7 +242,7 @@ pub fn uuid_hex(uuid: &[u8; 16]) -> String {
 /// the loose-ref backend inherits NTFS and APFS case insensitivity, so
 /// `Out` and `out` would collide. A Windows reserved device name is also
 /// refused: it cannot become a loose-ref file there.
-pub fn sanitize_label(label: &str) -> Result<String> {
+pub fn sanitize_label(label: &str) -> Result<String, Error> {
     let lowered = label.to_lowercase();
     // Only characters every shell reads literally: the label is
     // interpolated, unquoted, into the copy-pasteable git commands the
@@ -245,11 +259,11 @@ pub fn sanitize_label(label: &str) -> Result<String> {
         || !lowered.chars().all(allowed)
         || crate::tracked::names::is_windows_device_name(&lowered)
     {
-        bail!(
+        return Err(Error::InvalidInput(format!(
             "label {label:?} is not usable as a git ref component: use letters, \
              digits, dots, dashes and underscores, and avoid reserved device \
              names like con or aux"
-        );
+        )));
     }
     Ok(lowered)
 }

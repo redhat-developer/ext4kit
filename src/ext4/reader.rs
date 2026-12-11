@@ -17,8 +17,9 @@
 use super::extent::{EXT_INIT_MAX_LEN, ExtentTree, extent_len, verify_extent_header};
 use super::file::file_size;
 use super::open::{EXPECTED_COMPAT, EXPECTED_INCOMPAT, validate_geometry, validate_layout};
+use crate::error::Error;
 use crate::ext4::format::*;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{anyhow, bail};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
@@ -78,8 +79,8 @@ pub(crate) struct JournalSuperblock {
 impl JournalSuperblock {
     /// Parses and validates a journal superblock. `bytes` must cover at
     /// least `0x20` bytes.
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
-        let field = |offset: usize| -> Result<u32> {
+    pub(crate) fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
+        let field = |offset: usize| -> anyhow::Result<u32> {
             let bytes = bytes
                 .get(offset..offset + 4)
                 .ok_or_else(|| anyhow!("journal superblock is truncated"))?;
@@ -185,8 +186,8 @@ impl InodeBlockCache {
     fn get(
         &mut self,
         offset: u64,
-        fill: impl FnOnce(&mut [u8; BLOCK_SIZE]) -> Result<()>,
-    ) -> Result<Box<[u8; BLOCK_SIZE]>> {
+        fill: impl FnOnce(&mut [u8; BLOCK_SIZE]) -> Result<(), Error>,
+    ) -> Result<Box<[u8; BLOCK_SIZE]>, Error> {
         if let Some(block) = self.blocks.get(&offset) {
             // Refresh the LRU order on a hit.
             if let Some(position) = self.order.iter().position(|&key| key == offset) {
@@ -223,7 +224,7 @@ impl ImageReader {
     /// Opens an image for reading, whether the VM runs or not (a stopped VM
     /// is the easy case). Returns the reader and its view of the on-disk
     /// state; see [`ImageState`].
-    pub fn open(path: impl AsRef<Path>) -> Result<(Self, ImageState)> {
+    pub fn open(path: impl AsRef<Path>) -> Result<(Self, ImageState), Error> {
         let path = path.as_ref();
         let file = File::open(path).map_err(|error| {
             // ERROR_SHARING_VIOLATION: a process holds the image without
@@ -233,43 +234,65 @@ impl ImageReader {
             #[cfg(not(windows))]
             let is_sharing_violation = false;
             if is_sharing_violation {
-                anyhow!(
-                    "{} is held by another process without read sharing; \
-                     ext4kit needs FILE_SHARE_READ to read an image attached \
-                     to a running VM",
-                    path.display()
-                )
+                Error::Io {
+                    context: format!(
+                        "{} is held by another process without read sharing; \
+                         ext4kit needs FILE_SHARE_READ to read an image attached \
+                         to a running VM",
+                        path.display()
+                    ),
+                    source: error,
+                }
             } else {
-                anyhow!("cannot open {}: {error}", path.display())
+                Error::Io {
+                    context: format!("cannot open {}", path.display()),
+                    source: error,
+                }
             }
         })?;
-        let length = file.metadata()?.len();
+        let length = file
+            .metadata()
+            .map_err(|source| Error::Io {
+                context: format!("cannot inspect {}", path.display()),
+                source,
+            })?
+            .len();
         Self::from_backing(Backing::File { file, length })
     }
 
     /// Opens an in-memory image; the same validation as [`ImageReader::open`].
     /// Tests and the fuzz target use this to feed crafted bytes directly.
-    pub fn from_memory(data: Vec<u8>) -> Result<(Self, ImageState)> {
+    pub fn from_memory(data: Vec<u8>) -> Result<(Self, ImageState), Error> {
         Self::from_backing(Backing::Memory(data))
     }
 
-    fn from_backing(backing: Backing) -> Result<(Self, ImageState)> {
+    fn from_backing(backing: Backing) -> Result<(Self, ImageState), Error> {
         if backing.len() < 2 * 1024 {
-            bail!("the image is too small to be an ext4 image");
+            return Err(Error::UnsupportedImage(
+                "the image is too small to be an ext4 image".to_owned(),
+            ));
         }
         let boot = read_exact(&backing, 0, 8)?;
         if boot.starts_with(QCOW2_MAGIC) {
-            bail!("the file is a qcow2 image; ext4kit reads the raw image libkrun attaches");
+            return Err(Error::UnsupportedImage(
+                "the file is a qcow2 image; ext4kit reads the raw image libkrun attaches"
+                    .to_owned(),
+            ));
         }
         if boot.starts_with(VHDX_MAGIC) || boot.starts_with(VHD_MAGIC) {
-            bail!("the file is a VHD/VHDX image; ext4kit reads the raw image libkrun attaches");
+            return Err(Error::UnsupportedImage(
+                "the file is a VHD/VHDX image; ext4kit reads the raw image libkrun attaches"
+                    .to_owned(),
+            ));
         }
 
         let superblock_bytes = read_exact(&backing, 1024, std::mem::size_of::<Ext4SuperBlock>())?;
         let superblock =
             Ext4SuperBlock::read_from_bytes(&superblock_bytes).expect("the slice matches the size");
         if superblock.s_magic != EXT4_SUPER_MAGIC {
-            bail!("not an ext4 image: bad superblock magic");
+            return Err(Error::UnsupportedImage(
+                "not an ext4 image: bad superblock magic".to_owned(),
+            ));
         }
         validate_layout(&superblock)?;
         let (groups_number, inodes_per_group) = validate_geometry(&superblock)?;
@@ -283,26 +306,28 @@ impl ImageReader {
             || incompat & !EXT4_FEATURE_INCOMPAT_RECOVER != EXPECTED_INCOMPAT
             || (needs_recovery && !has_journal)
         {
-            bail!(
+            return Err(Error::UnsupportedImage(format!(
                 "unsupported ext4 features (compat {compat:#x}, incompat {incompat:#x}): \
                  only raw images created by ext4kit can be read"
-            );
+            )));
         }
         // Extra ro_compat bits are accepted: they only constrain writers.
         // The dx hash is computed with signed chars; an image flagged for
         // unsigned hashing would get index entries the kernel cannot find.
         let flags = read_exact(&backing, 1024 + EXT4_SUPERBLOCK_FLAGS_OFFSET as u64, 4)?;
         if u32::from_le_bytes(flags.try_into().unwrap()) & EXT2_FLAGS_UNSIGNED_HASH != 0 {
-            bail!("unsupported ext4 image: directory hashes use unsigned characters");
+            return Err(Error::UnsupportedImage(
+                "directory hashes use unsigned characters".to_owned(),
+            ));
         }
 
         // The file may be larger than the filesystem, never smaller.
         let fs_bytes = u64::from(superblock.s_blocks_count_lo) * BLOCK_SIZE as u64;
         if backing.len() < fs_bytes {
-            bail!(
+            return Err(Error::InconsistentImage(format!(
                 "image is truncated: the superblock describes {fs_bytes} bytes, but only {} are present",
                 backing.len()
-            );
+            )));
         }
 
         let descriptor_size = std::mem::size_of::<Ext4GroupDesc>();
@@ -315,7 +340,9 @@ impl ImageReader {
             let start = u64::from(descriptor.bg_inode_table_lo);
             if start == 0 || start + inode_table_blocks as u64 > superblock.s_blocks_count_lo.into()
             {
-                bail!("block group {index} inode table lies outside the filesystem");
+                return Err(Error::InconsistentImage(format!(
+                    "block group {index} inode table lies outside the filesystem"
+                )));
             }
             inode_table_start.push(descriptor.bg_inode_table_lo);
         }
@@ -334,11 +361,11 @@ impl ImageReader {
     /// Re-reads the primary superblock and the journal superblock with fresh
     /// positional reads and returns the current state. The publication gates
     /// call this between the last content read and the ref update.
-    pub fn recheck_state(&self) -> Result<ImageState> {
+    pub fn recheck_state(&self) -> Result<ImageState, Error> {
         self.derive_state()
     }
 
-    fn derive_state(&self) -> Result<ImageState> {
+    fn derive_state(&self) -> Result<ImageState, Error> {
         let superblock_bytes =
             read_exact(&self.backing, 1024, std::mem::size_of::<Ext4SuperBlock>())?;
         let superblock =
@@ -368,37 +395,53 @@ impl ImageReader {
     }
 
     /// Reads the journal superblock and reports whether the log is empty.
-    /// The reader never replays a journal.
-    fn journal_empty(&self) -> Result<bool> {
+    /// The reader never replays a journal. A malformed journal is an
+    /// [`Error::InconsistentImage`]; an unreadable one keeps its
+    /// [`Error::Io`] classification.
+    fn journal_empty(&self) -> Result<bool, Error> {
         if !self.has_journal {
             return Ok(true);
         }
         let journal_inum = self.superblock._s_journal_inum;
         if journal_inum == 0 || journal_inum > self.superblock.s_inodes_count {
-            bail!("has_journal is set but the journal inode number is invalid");
+            return Err(Error::InconsistentImage(
+                "has_journal is set but the journal inode number is invalid".to_owned(),
+            ));
         }
         let inode = self.read_inode_fresh(journal_inum)?;
         if inode.i_flags & EXT4_EXTENTS_FL == 0 {
-            bail!("journal inode {journal_inum} does not use extents");
+            return Err(Error::InconsistentImage(format!(
+                "journal inode {journal_inum} does not use extents"
+            )));
         }
         let tree = self.read_extent_tree(&inode)?;
         let block = self.extent_at_block_zero(&tree.leaves)?;
         let bytes = self.read_bytes(block * BLOCK_SIZE as u64, BLOCK_SIZE)?;
-        Ok(JournalSuperblock::parse(&bytes)?.is_empty())
+        JournalSuperblock::parse(&bytes)
+            .map(|journal| journal.is_empty())
+            .map_err(|error| {
+                Error::InconsistentImage(format!("journal inode {journal_inum}: {error:#}"))
+            })
     }
 
     /// The physical start of the extent covering logical block 0, validated
     /// against the filesystem size. `leaves.first()` is not enough: a
     /// crafted tree can order or place its extents arbitrarily, and both
     /// the journal superblock and slow symlinks live at logical block 0.
-    fn extent_at_block_zero(&self, leaves: &[Ext4Extent]) -> Result<u64> {
+    fn extent_at_block_zero(&self, leaves: &[Ext4Extent]) -> Result<u64, Error> {
         let extent = leaves
             .iter()
             .find(|extent| extent.ee_block == 0)
-            .ok_or_else(|| anyhow!("the extent tree has no extent at logical block 0"))?;
+            .ok_or_else(|| {
+                Error::InconsistentImage(
+                    "the extent tree has no extent at logical block 0".to_owned(),
+                )
+            })?;
         let start = u64::from(extent.ee_start_lo) | (u64::from(extent.ee_start_hi) << 32);
         if start >= u64::from(self.superblock.s_blocks_count_lo) {
-            bail!("the extent at logical block 0 starts outside the filesystem");
+            return Err(Error::InconsistentImage(
+                "the extent at logical block 0 starts outside the filesystem".to_owned(),
+            ));
         }
         Ok(start)
     }
@@ -416,14 +459,14 @@ impl ImageReader {
     /// Reads `len` bytes at `offset`, bounds-checked against the file. This
     /// is the one accessor every on-disk index funnels through: an
     /// out-of-range read is an error, never a panic or a short buffer.
-    pub fn read_bytes(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+    pub fn read_bytes(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
         read_exact(&self.backing, offset, len)
     }
 
     /// Returns the inode-table record for `ino` through the block cache.
     /// For an inode whose bytes must be current (the snapshot framing
     /// invariant), use [`ImageReader::read_inode_fresh`].
-    pub fn read_inode(&self, ino: u32) -> Result<Ext4Inode> {
+    pub fn read_inode(&self, ino: u32) -> Result<Ext4Inode, Error> {
         let offset = self.inode_offset(ino)?;
         let block_offset = offset & !(BLOCK_SIZE as u64 - 1);
         let mut cache = self
@@ -433,19 +476,22 @@ impl ImageReader {
         let block = cache.get(block_offset, |block| {
             self.backing
                 .read_at(block, block_offset)
-                .map_err(|error| anyhow!("cannot read the inode table: {error}"))
+                .map_err(|source| Error::Io {
+                    context: "cannot read the inode table".to_owned(),
+                    source,
+                })
         })?;
         let within = (offset - block_offset) as usize;
-        let bytes = block
-            .get(within..within + INODE_SIZE)
-            .ok_or_else(|| anyhow!("inode {ino} straddles an inode-table block"))?;
+        let bytes = block.get(within..within + INODE_SIZE).ok_or_else(|| {
+            Error::InconsistentImage(format!("inode {ino} straddles an inode-table block"))
+        })?;
         Ok(Ext4Inode::read_from_bytes(bytes).expect("INODE_SIZE slices always parse"))
     }
 
     /// Returns the inode-table record for `ino` with a direct positional
     /// read, bypassing the cache: the snapshot framing invariant reads the
     /// inode exactly once and streams its extents from that read.
-    pub fn read_inode_fresh(&self, ino: u32) -> Result<Ext4Inode> {
+    pub fn read_inode_fresh(&self, ino: u32) -> Result<Ext4Inode, Error> {
         let offset = self.inode_offset(ino)?;
         let bytes = self.read_bytes(offset, INODE_SIZE)?;
         Ok(Ext4Inode::read_from_bytes(&bytes).expect("INODE_SIZE slices always parse"))
@@ -453,9 +499,11 @@ impl ImageReader {
 
     /// The byte offset of `ino` inside its inode table, after validating the
     /// number against the superblock's inode count.
-    fn inode_offset(&self, ino: u32) -> Result<u64> {
+    fn inode_offset(&self, ino: u32) -> Result<u64, Error> {
         if ino == 0 || ino > self.superblock.s_inodes_count {
-            bail!("inode {ino} does not exist");
+            return Err(Error::InconsistentImage(format!(
+                "inode {ino} does not exist"
+            )));
         }
         let inodes_per_group = u64::from(self.superblock.s_inodes_per_group);
         let group = (u64::from(ino) - 1) / inodes_per_group;
@@ -476,7 +524,7 @@ impl ImageReader {
     /// referenced only once, and the walk is bounded by the inode's own
     /// block count, so a crafted tree cannot cycle, read outside the image
     /// or exhaust memory.
-    fn read_extent_tree(&self, inode: &Ext4Inode) -> Result<ExtentTree> {
+    fn read_extent_tree(&self, inode: &Ext4Inode) -> Result<ExtentTree, Error> {
         let fs_blocks = u64::from(self.superblock.s_blocks_count_lo);
         // Every leaf and tree node consumes at least one of the inode's own
         // blocks (i_blocks counts data, tree and xattr blocks alike), so it
@@ -489,44 +537,52 @@ impl ImageReader {
         let mut visited: HashSet<u64> = HashSet::new();
         let mut stack: Vec<(Vec<u8>, Option<u16>)> = vec![(inode.i_block.to_vec(), None)];
         while let Some((node, expected_depth)) = stack.pop() {
-            let header = verify_extent_header(&node)?;
+            let header = verify_extent_header(&node).map_err(|error| {
+                Error::InconsistentImage(format!("invalid extent header: {error:#}"))
+            })?;
             let depth = header.eh_depth;
             if depth > MAX_EXTENT_DEPTH || expected_depth.is_some_and(|d| d != depth) {
-                bail!("invalid extent tree depth {depth}");
+                return Err(Error::InconsistentImage(format!(
+                    "invalid extent tree depth {depth}"
+                )));
             }
             let mut children = Vec::new();
             for i in 0..header.eh_entries as usize {
-                let entry = node
-                    .get(12 + i * 12..24 + i * 12)
-                    .ok_or_else(|| anyhow!("extent entry {i} is truncated"))?;
+                let entry = node.get(12 + i * 12..24 + i * 12).ok_or_else(|| {
+                    Error::InconsistentImage(format!("extent entry {i} is truncated"))
+                })?;
                 if depth == 0 {
-                    tree.leaves.push(
-                        Ext4Extent::read_from_bytes(entry)
-                            .map_err(|_| anyhow!("invalid extent entry"))?,
-                    );
+                    tree.leaves
+                        .push(Ext4Extent::read_from_bytes(entry).map_err(|_| {
+                            Error::InconsistentImage("invalid extent entry".to_owned())
+                        })?);
                 } else {
                     let idx = Ext4ExtentIdx::read_from_bytes(entry)
-                        .map_err(|_| anyhow!("invalid extent index"))?;
+                        .map_err(|_| Error::InconsistentImage("invalid extent index".to_owned()))?;
                     let block = u64::from(idx.ei_leaf_lo) | (u64::from(idx.ei_leaf_hi) << 32);
                     if block == 0 || block >= fs_blocks {
-                        bail!("extent block {block} is outside the filesystem");
+                        return Err(Error::InconsistentImage(format!(
+                            "extent block {block} is outside the filesystem"
+                        )));
                     }
                     // The kernel never points two index entries at the same
                     // node; unrepeated references would let a crafted tree
                     // amplify the walk without limit.
                     if !visited.insert(block) {
-                        bail!("extent tree references block {block} more than once");
+                        return Err(Error::InconsistentImage(format!(
+                            "extent tree references block {block} more than once"
+                        )));
                     }
                     tree.tree_blocks.push(idx.ei_leaf_lo);
                     children.push((block, depth));
                 }
                 if tree.leaves.len() + tree.tree_blocks.len() > owned as usize {
-                    bail!(
+                    return Err(Error::InconsistentImage(format!(
                         "the extent tree maps more blocks than its inode owns \
                          ({} entries, {} owned)",
                         tree.leaves.len() + tree.tree_blocks.len(),
                         owned
-                    );
+                    )));
                 }
             }
             // Push reversed so the stack pops the children in on-disk order.
@@ -546,7 +602,7 @@ impl ImageReader {
     /// Every block of an indexed directory is scanned, like
     /// [`Ext4ImageBuilder::directory_entries`]: dx root and node blocks
     /// parse as ordinary blocks whose only live records are `.` and `..`.
-    pub fn directory_entries_raw(&self, dir: u32) -> Result<Vec<(Vec<u8>, u32)>> {
+    pub fn directory_entries_raw(&self, dir: u32) -> anyhow::Result<Vec<(Vec<u8>, u32)>> {
         let inode = self.read_inode(dir)?;
         if !inode.is_dir() {
             bail!("inode {dir} is not a directory");
@@ -566,7 +622,7 @@ impl ImageReader {
     /// the inode's own block count (`i_blocks_lo` counts 512-byte sectors):
     /// a crafted directory cannot make the reader scan more blocks than the
     /// kernel ever allocated for it.
-    fn directory_blocks(&self, dir: u32, inode: &Ext4Inode) -> Result<Vec<u32>> {
+    fn directory_blocks(&self, dir: u32, inode: &Ext4Inode) -> anyhow::Result<Vec<u32>> {
         let extents = self.read_extent_tree(inode)?.leaves;
         let fs_blocks = u64::from(self.superblock.s_blocks_count_lo);
         let mut blocks = Vec::new();
@@ -597,7 +653,11 @@ impl ImageReader {
     /// stream and the data come from one read of the inode (the snapshot
     /// framing invariant). The number of bytes written is the inode's
     /// `i_size`; bounding it against a policy limit is the caller's job.
-    pub fn read_file_from(&self, inode: &Ext4Inode, writer: &mut impl Write) -> Result<u64> {
+    pub fn read_file_from(
+        &self,
+        inode: &Ext4Inode,
+        writer: &mut impl Write,
+    ) -> anyhow::Result<u64> {
         if inode.file_type() != S_IFREG {
             bail!("the inode is not a regular file");
         }
@@ -662,7 +722,7 @@ impl ImageReader {
     /// a target that is not valid UTF-8 is returned as-is instead of
     /// failing. Fast targets live in `i_block`; slow ones in the extent at
     /// logical block 0.
-    pub fn symlink_target_bytes(&self, inode: &Ext4Inode) -> Result<Vec<u8>> {
+    pub fn symlink_target_bytes(&self, inode: &Ext4Inode) -> anyhow::Result<Vec<u8>> {
         if inode.file_type() != S_IFLNK {
             bail!("the inode is not a symlink");
         }
@@ -692,17 +752,22 @@ fn owned_blocks(inode: &Ext4Inode) -> u64 {
 }
 
 /// Reads exactly `len` bytes at `offset` from `backing`.
-fn read_exact(backing: &Backing, offset: u64, len: usize) -> Result<Vec<u8>> {
-    let end = offset
-        .checked_add(len as u64)
-        .ok_or_else(|| anyhow!("read at {offset} of {len} bytes overflows"))?;
+fn read_exact(backing: &Backing, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
+    let end = offset.checked_add(len as u64).ok_or_else(|| {
+        Error::InconsistentImage(format!("read at {offset} of {len} bytes overflows"))
+    })?;
     if end > backing.len() {
-        bail!("read at {offset} of {len} bytes lies outside the image");
+        return Err(Error::InconsistentImage(format!(
+            "read at {offset} of {len} bytes lies outside the image"
+        )));
     }
     let mut buf = vec![0u8; len];
     backing
         .read_at(&mut buf, offset)
-        .map_err(|error| anyhow!("cannot read the image at {offset}: {error}"))?;
+        .map_err(|source| Error::Io {
+            context: format!("cannot read the image at {offset}"),
+            source,
+        })?;
     Ok(buf)
 }
 
@@ -712,7 +777,7 @@ fn read_exact(backing: &Backing, offset: u64, len: usize) -> Result<Vec<u8>> {
 /// inside the block, with the name inside the record), but keeps the names
 /// as raw bytes so hostile content is classified by the caller instead of
 /// failing the walk.
-fn parse_dir_block(block: &[u8]) -> Result<Vec<(Vec<u8>, u32)>> {
+fn parse_dir_block(block: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, u32)>> {
     let mut entries = Vec::new();
     let mut off = 0usize;
     while off < BLOCK_SIZE {
@@ -1124,6 +1189,25 @@ mod tests {
         let (group, index) = builder.inode_location(ino);
         builder.group_descriptors[group].bg_inode_table_lo as usize * BLOCK_SIZE
             + index * INODE_SIZE
+    }
+
+    #[test]
+    fn a_malformed_journal_is_an_inconsistent_image_not_internal() {
+        let builder = fixture();
+        let mut bytes = builder.disk_data.to_vec();
+        let range = 1024..1024 + std::mem::size_of::<Ext4SuperBlock>();
+        let mut superblock = Ext4SuperBlock::read_from_bytes(&bytes[range.clone()]).unwrap();
+        superblock.s_feature_compat |= EXT4_FEATURE_COMPAT_HAS_JOURNAL;
+        // has_journal with no journal inode: the state derivation refuses.
+        superblock._s_journal_inum = 0;
+        bytes[range].copy_from_slice(superblock.as_bytes());
+
+        let error = ImageReader::from_memory(bytes).err().unwrap();
+        assert!(
+            matches!(error, Error::InconsistentImage(_)),
+            "expected InconsistentImage, got {error:?}"
+        );
+        assert!(!matches!(error, Error::Internal(_)), "{error:?}");
     }
 
     #[test]

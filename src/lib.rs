@@ -22,6 +22,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod api;
+pub mod error;
 pub mod ext4;
 pub mod host;
 pub mod oci;

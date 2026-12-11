@@ -581,8 +581,8 @@ pub fn discover_repo(path: &Path) -> Result<Option<Repo>> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stderr.contains("dubious ownership") {
         bail!(
-            "git refused {} for ownership reasons; run `git config --global \
-             --add safe.directory <path>` as this user",
+            "git refused {} for ownership reasons; add it to safe.directory in this \
+             user's global git config",
             path.display()
         )
     }

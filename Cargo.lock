@@ -489,6 +489,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "zerocopy",

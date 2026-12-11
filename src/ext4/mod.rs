@@ -277,8 +277,14 @@ impl Ext4ImageBuilder {
             .checked_mul(1024 * 1024)
             .ok_or_else(|| std::io::Error::other("image size overflow"))?;
         // Reject sizes no block group fits before truncating the output file.
-        let geometry = Self::plan_geometry(image_size_bytes / BLOCK_SIZE)
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        // The typed error travels inside the io::Error so the API can keep
+        // `NoSpace` distinct from a full host volume (StorageFull below).
+        let geometry = Self::plan_geometry(image_size_bytes / BLOCK_SIZE).map_err(|err| {
+            match err.downcast::<crate::error::Error>() {
+                Ok(error) => std::io::Error::other(error),
+                Err(err) => std::io::Error::other(err.to_string()),
+            }
+        })?;
         let path = output_path.as_ref().to_owned();
 
         #[cfg(windows)]
@@ -510,6 +516,20 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
         assert_eq!(std::fs::read(&path)?, b"previous image");
         Ok(())
+    }
+
+    #[test]
+    fn a_size_with_no_block_group_is_no_space() {
+        let error = Ext4ImageBuilder::plan_geometry(10)
+            .err()
+            .expect("no block group fits");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::error::Error>(),
+                Some(crate::error::Error::NoSpace)
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

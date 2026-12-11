@@ -724,7 +724,7 @@ fn mounted_old_images_are_refused_until_replaced() {
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("mounted or was not cleanly unmounted"),
+        stderr.contains("is mounted or the guest freeze was lost"),
         "{stderr}"
     );
     assert_eq!(file_hash(&image), image_hash);
@@ -944,7 +944,7 @@ fn a_missing_git_still_gates_the_old_image() {
     // The refusal fires before the missing-git warning is even printed:
     // the image gates do not depend on git being present.
     assert!(
-        stderr.contains("mounted or was not cleanly unmounted"),
+        stderr.contains("is mounted or the guest freeze was lost"),
         "{stderr}"
     );
     assert_eq!(file_hash(&image), image_hash);
@@ -1899,7 +1899,9 @@ fn snapshot_without_a_sidecar_is_refused_with_the_documented_message() {
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("no tracked folders recorded"), "{stderr}");
-    assert!(stderr.contains("--add"), "{stderr}");
+    // The library's message names no CLI flag; the CLI's own advice is the
+    // place for one.
+    assert!(!stderr.contains("--add"), "{stderr}");
     assert_eq!(
         git_stdout(&fixture.repo, &["for-each-ref", "refs/ext4kit/"]),
         "",
@@ -2737,10 +2739,12 @@ fn a_freeze_lost_after_the_build_is_caught_before_the_cas() {
     options.after_build = Some(Box::new(move || mark_mounted(&path)));
     let outcome = snapshot_lib::snapshot(&image, &options).expect("a gate is a result");
     assert_eq!(outcome.repos.len(), 1);
-    let snapshot_lib::RepoOutcome::Failed(reason) = &outcome.repos[0].outcome else {
+    let snapshot_lib::RepoOutcome::Failed(snapshot_lib::RepoFailure::Refused { gates, .. }) =
+        &outcome.repos[0].outcome
+    else {
         panic!("expected a refused publish, got {:?}", outcome.repos[0]);
     };
-    assert!(reason.contains("freeze was lost"), "{reason}");
+    assert_eq!(gates, &vec![snapshot_lib::Gate::FreezeLost]);
     assert_eq!(outcome.repos[0].gates, vec![snapshot_lib::Gate::FreezeLost]);
     assert_eq!(head_sha(&fixture.repo, "out"), None, "no head is created");
     assert!(pending_refs(&fixture.repo, "out").is_empty());
@@ -2758,10 +2762,12 @@ fn a_before_publish_refusal_publishes_nothing() {
     let mut options = snapshot_options();
     options.before_publish = Some(Box::new(|| false));
     let outcome = snapshot_lib::snapshot(&image, &options).expect("a gate is a result");
-    let snapshot_lib::RepoOutcome::Failed(reason) = &outcome.repos[0].outcome else {
+    let snapshot_lib::RepoOutcome::Failed(snapshot_lib::RepoFailure::Refused { gates, .. }) =
+        &outcome.repos[0].outcome
+    else {
         panic!("expected a refused publish, got {:?}", outcome.repos[0]);
     };
-    assert!(reason.contains("before_publish"), "{reason}");
+    assert_eq!(gates, &vec![snapshot_lib::Gate::BeforePublish]);
     assert_eq!(
         outcome.repos[0].gates,
         vec![snapshot_lib::Gate::BeforePublish]
@@ -2783,7 +2789,7 @@ fn a_before_publish_refusal_publishes_nothing() {
             .notes
             .iter()
             .any(|note| note.contains("published despite a failed gate")
-                && note.contains("before_publish")),
+                && note.contains("freeze lease")),
         "{:?}",
         outcome.repos[0].notes
     );
@@ -2808,14 +2814,15 @@ fn a_journal_less_image_that_moved_is_unstable_until_allowed() {
     let mut options = snapshot_options();
     options.after_build = Some(Box::new(move || rewrite_image_file(&path, first)));
     let outcome = snapshot_lib::snapshot(&image, &options).expect("a gate is a result");
-    let snapshot_lib::RepoOutcome::Failed(reason) = &outcome.repos[0].outcome else {
+    let snapshot_lib::RepoOutcome::Failed(snapshot_lib::RepoFailure::Refused {
+        gates,
+        changed_paths,
+    }) = &outcome.repos[0].outcome
+    else {
         panic!("expected a refused publish, got {:?}", outcome.repos[0]);
     };
-    assert!(
-        reason.contains("changed while they were being read"),
-        "{reason}"
-    );
-    assert!(reason.contains("/opt/repo/a.txt"), "{reason}");
+    assert_eq!(gates, &vec![snapshot_lib::Gate::Unstable]);
+    assert_eq!(changed_paths, &vec!["/opt/repo/a.txt".to_owned()]);
     assert_eq!(outcome.repos[0].gates, vec![snapshot_lib::Gate::Unstable]);
     assert_eq!(
         outcome.repos[0].changed_paths,

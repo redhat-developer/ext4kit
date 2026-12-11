@@ -24,12 +24,13 @@ use crate::ext4::reader::ImageReader;
 use crate::host::git::Repo;
 use crate::tracked::{
     Mapping,
-    commit::{self, BaseOptions, Budget, CommitRequest, NoteSummary},
+    commit::{self, BaseOptions, Budget, BudgetExceeded, CommitRequest, NoteSummary},
     scan::EntryKind,
     sidecar::RepoRecord,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use std::{
+    fmt,
     path::Path,
     time::{Duration, Instant},
 };
@@ -46,9 +47,123 @@ pub enum RepoOutcome {
     Concurrent,
     /// A dry run planned this commit without writing it.
     Planned(PlannedChanges),
-    /// The snapshot was refused or could not be built; the message says
-    /// why.
-    Failed(String),
+    /// The snapshot was refused or could not be built.
+    Failed(RepoFailure),
+}
+
+/// Why one repository did not publish.
+///
+/// The late gates are typed here, built where they fire, so a wrapper
+/// never recovers a refusal from display text. The free-text variants
+/// name no CLI flag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepoFailure {
+    /// A publication gate fired after the commit was built, including the
+    /// wrapper's `before_publish` lease check. `changed_paths` is the
+    /// stability pass's evidence for [`Gate::Unstable`].
+    Refused {
+        gates: Vec<Gate>,
+        changed_paths: Vec<String>,
+    },
+    /// The run's byte budget was exhausted while streaming.
+    BudgetExceeded(BudgetExceeded),
+    /// The repository is stale, moved or missing, or the sidecar maps no
+    /// paths into it.
+    Repository(String),
+    /// The scan, the stream or the fast-import build failed.
+    Build(String),
+    /// A git command failed.
+    Git(String),
+}
+
+impl RepoFailure {
+    /// A fresh freeze and run may succeed: a refusal where every gate is
+    /// [`Gate::Unstable`], [`Gate::FreezeLost`] or
+    /// [`Gate::BeforePublish`]. [`Gate::JournalNotEmpty`] needs the kernel
+    /// to replay the journal first, and the other variants need the user
+    /// to fix something.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Refused { gates, .. } => {
+                !gates.is_empty()
+                    && gates.iter().all(|gate| {
+                        matches!(
+                            gate,
+                            Gate::Unstable | Gate::FreezeLost | Gate::BeforePublish
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// The guest-side advice for every gate a refusal fired, deduplicated.
+    ///
+    /// The display states the fact only; a caller that shows the failure
+    /// to a person adds these.
+    pub fn remedies(&self) -> Vec<&'static str> {
+        let Self::Refused { gates, .. } = self else {
+            return Vec::new();
+        };
+        let mut remedies = Vec::new();
+        for gate in gates {
+            let remedy = gate.remedy();
+            if !remedies.contains(&remedy) {
+                remedies.push(remedy);
+            }
+        }
+        remedies
+    }
+}
+
+impl fmt::Display for RepoFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused {
+                gates,
+                changed_paths,
+            } => {
+                let gates = gates
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                formatter.write_str(&gates)?;
+                if !changed_paths.is_empty() {
+                    write!(
+                        formatter,
+                        " (changed: {})",
+                        commit::summarize(changed_paths)
+                    )?;
+                }
+                Ok(())
+            }
+            Self::BudgetExceeded(error) => write!(formatter, "{error}"),
+            Self::Repository(reason) | Self::Build(reason) | Self::Git(reason) => {
+                formatter.write_str(reason)
+            }
+        }
+    }
+}
+
+/// Classifies a git command failure.
+fn git_failure(error: anyhow::Error) -> RepoFailure {
+    RepoFailure::Git(format!("{error:#}"))
+}
+
+/// Classifies a stale or unusable repository record: a sidecar base commit
+/// that no longer resolves, or a base ref that cannot be restored.
+fn repository_failure(error: anyhow::Error) -> RepoFailure {
+    RepoFailure::Repository(format!("{error:#}"))
+}
+
+/// Classifies a build failure, keeping the budget error typed so a caller
+/// can retry or raise the budget from the variant rather than the text.
+fn build_failure(error: anyhow::Error) -> RepoFailure {
+    match error.downcast::<BudgetExceeded>() {
+        Ok(exceeded) => RepoFailure::BudgetExceeded(exceeded),
+        Err(error) => RepoFailure::Build(format!("{error:#}")),
+    }
 }
 
 /// What a dry run's commit plan holds. Paths are repo-relative, in walk
@@ -170,9 +285,11 @@ impl Drop for ScratchRef<'_> {
 /// label, the create-time `include_ignored`, and any run note such as a
 /// UUID mismatch). `budget` is the run's byte budget, shared across every
 /// repository so a multi-repo run stays under one cap.
-/// Errors are repository-level failures (a build or git error); a refused
-/// gate is a [`RepoOutcome::Failed`] so the caller can still report the
-/// other repositories that did publish.
+///
+/// Errors are repository-level: a build or git failure, or an exhausted
+/// byte budget. A refused gate is *not* an error; it is
+/// [`RepoOutcome::Failed`] with [`RepoFailure::Refused`], so the caller can
+/// still report the other repositories that did publish.
 pub fn snapshot_repo(
     reader: &ImageReader,
     record: &RepoRecord,
@@ -181,7 +298,7 @@ pub fn snapshot_repo(
     settings: &RepoSettings<'_>,
     options: &SnapshotOptions,
     budget: &mut Budget,
-) -> Result<RepoReport> {
+) -> Result<RepoReport, RepoFailure> {
     let repo = Repo::at(record.root.as_str());
     let mut notes = Vec::new();
     let root = record.root.clone();
@@ -190,27 +307,31 @@ pub fn snapshot_repo(
     // every pending ref of the label. A dry run changes nothing, so it
     // leaves even a stale one in place.
     if !options.dry_run {
-        let stale = repo.refs_with_prefix(&pending_prefix(settings.label))?;
-        repo.delete_refs(&stale)?;
+        let stale = repo
+            .refs_with_prefix(&pending_prefix(settings.label))
+            .map_err(git_failure)?;
+        repo.delete_refs(&stale).map_err(git_failure)?;
     }
 
     let head = head_ref(settings.label);
     let base = base_ref(settings.label);
-    let head_at_start = repo.rev_parse_optional(&head)?;
+    let head_at_start = repo.rev_parse_optional(&head).map_err(git_failure)?;
     // The base is both the counter's start and the eol anchor, so it is
     // restored whenever the object survives, even when `head` exists:
     // a user may delete the ref while keeping the object. A dry run must
     // not restore it, so it resolves the sidecar's SHA read-only.
-    let base_sha = match repo.rev_parse_optional(&base)? {
+    let base_sha = match repo.rev_parse_optional(&base).map_err(git_failure)? {
         Some(sha) => sha,
-        None if options.dry_run => base_from_sidecar(&repo, record)?,
-        None => restore_base(&repo, &base, record)?,
+        None if options.dry_run => base_from_sidecar(&repo, record).map_err(repository_failure)?,
+        None => restore_base(&repo, &base, record).map_err(repository_failure)?,
     };
     let parent = head_at_start.clone().unwrap_or_else(|| base_sha.clone());
     // `base^` is the fixed eol tree, and its absence is also how the
     // footer knows the repository had no commits at create. Resolved
     // read-only here so a dry run can report it too.
-    let eol_reference = repo.rev_parse_optional(&format!("{base_sha}^"))?;
+    let eol_reference = repo
+        .rev_parse_optional(&format!("{base_sha}^"))
+        .map_err(git_failure)?;
     let unborn = eol_reference.is_none();
     let report = |outcome: RepoOutcome,
                   notes: Vec<String>,
@@ -238,7 +359,8 @@ pub fn snapshot_repo(
     };
 
     if options.dry_run {
-        let plan = commit::plan_repo_commit(reader, &repo, mappings, &base_options, Some(&parent))?;
+        let plan = commit::plan_repo_commit(reader, &repo, mappings, &base_options, Some(&parent))
+            .map_err(build_failure)?;
         let changes = planned_changes(mappings, &plan.planned, options.max_blob_bytes);
         let (planning_notes, scan, details) = plan.into_notes();
         notes.extend(planning_notes);
@@ -257,13 +379,16 @@ pub fn snapshot_repo(
         ));
     }
 
-    let number = repo.rev_list_count(&format!("{base_sha}..{parent}"))? + 1;
+    let number = repo
+        .rev_list_count(&format!("{base_sha}..{parent}"))
+        .map_err(git_failure)?
+        + 1;
 
     let reference = format!(
         "{}{}-{}",
         pending_prefix(settings.label),
         std::process::id(),
-        random_hex()?
+        random_hex().map_err(|error| RepoFailure::Build(format!("{error:#}")))?
     );
     let mut scratch = ScratchRef::new(&repo, reference.clone());
     let mut message = format!(
@@ -289,7 +414,8 @@ pub fn snapshot_repo(
         &request,
         budget,
         &mut notes,
-    )?;
+    )
+    .map_err(build_failure)?;
     let new = artifact.commit.clone();
     let details = artifact.notes;
     scratch.sha = Some(new.clone());
@@ -305,7 +431,7 @@ pub fn snapshot_repo(
     let publish_started = Instant::now();
 
     // An unchanged tree leaves `head` and every ref untouched.
-    if repo.tree_oid(&new)? == repo.tree_oid(&parent)? {
+    if repo.tree_oid(&new).map_err(git_failure)? == repo.tree_oid(&parent).map_err(git_failure)? {
         phases.publish = publish_started.elapsed();
         return Ok(report(
             RepoOutcome::NoChanges,
@@ -338,21 +464,28 @@ pub fn snapshot_repo(
     // The gates re-read the image now, after the last content read and
     // before the ref update. `--allow-unstable` still evaluates every
     // gate; it only decides what to do with a fired one.
-    let state = reader.recheck_state()?;
+    let state = reader
+        .recheck_state()
+        .map_err(|error| RepoFailure::Build(error.chain()))?;
+
     let mut fired = gate::state_gates(&state, options.crash_recovery_ok);
     if let Some(before_publish) = &options.before_publish
         && !before_publish()
     {
         fired.push(Gate::BeforePublish);
     }
-    let stability = gate::stability_gates(reader, &state, mappings, &artifact.scans)?;
+    let stability =
+        gate::stability_gates(reader, &state, mappings, &artifact.scans).map_err(build_failure)?;
     fired.extend(stability.gates);
     let changed = stability.changed_paths;
     if !fired.is_empty() {
         if !options.allow_unstable {
             phases.publish = publish_started.elapsed();
             return Ok(report(
-                RepoOutcome::Failed(describe_gates(&fired, &changed)),
+                RepoOutcome::Failed(RepoFailure::Refused {
+                    gates: fired.clone(),
+                    changed_paths: changed.clone(),
+                }),
                 notes,
                 phases,
                 fired,
@@ -393,12 +526,15 @@ pub fn snapshot_repo(
             ))
         }
         Err(error) => {
-            let current = repo.rev_parse_optional(&head).with_context(|| {
-                format!(
-                    "the update of {head} failed ({error:#}) and its current value \
-                     could not be read"
-                )
-            })?;
+            let current = repo
+                .rev_parse_optional(&head)
+                .with_context(|| {
+                    format!(
+                        "the update of {head} failed ({error:#}) and its current value \
+                         could not be read"
+                    )
+                })
+                .map_err(git_failure)?;
             if current != head_at_start {
                 phases.publish = publish_started.elapsed();
                 Ok(report(
@@ -411,7 +547,9 @@ pub fn snapshot_repo(
                     details,
                 ))
             } else {
-                Err(error.context(format!("cannot move {head} in {}", record.root)))
+                Err(git_failure(
+                    error.context(format!("cannot move {head} in {}", record.root)),
+                ))
             }
         }
     }
@@ -459,7 +597,7 @@ fn base_from_sidecar(repo: &Repo, record: &RepoRecord) -> Result<String> {
         .ok_or_else(|| {
             anyhow!(
                 "the base commit {sha} recorded for {} no longer exists; re-create the \
-                 image with --track to start a new chain",
+                 image with tracking to start a new chain",
                 record.root
             )
         })
@@ -498,20 +636,6 @@ fn restore_base(repo: &Repo, base: &str, record: &RepoRecord) -> Result<String> 
         return Err(error.context(format!("cannot restore {base} in {}", record.root)));
     }
     Ok(commit)
-}
-
-/// The gate text for a refusal, with the changed paths when the stability
-/// pass fired.
-fn describe_gates(gates: &[Gate], changed: &[String]) -> String {
-    let mut text = gates
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ");
-    if !changed.is_empty() {
-        text.push_str(&format!(" (changed: {})", commit::summarize(changed)));
-    }
-    text
 }
 
 /// The image's file name, for the commit message.
@@ -896,6 +1020,62 @@ mod tests {
     }
 
     #[test]
+    fn repo_failure_retryability_is_table_tested() {
+        let refused = |gates: Vec<Gate>| RepoFailure::Refused {
+            gates,
+            changed_paths: Vec::new(),
+        };
+        assert!(refused(vec![Gate::FreezeLost]).is_retryable());
+        assert!(refused(vec![Gate::Unstable]).is_retryable());
+        assert!(refused(vec![Gate::BeforePublish]).is_retryable());
+        assert!(
+            refused(vec![Gate::FreezeLost, Gate::Unstable, Gate::BeforePublish]).is_retryable()
+        );
+        assert!(!refused(vec![Gate::JournalNotEmpty]).is_retryable());
+        assert!(!refused(vec![Gate::FreezeLost, Gate::JournalNotEmpty]).is_retryable());
+        assert!(!RepoFailure::Repository(String::new()).is_retryable());
+        assert!(!RepoFailure::Build(String::new()).is_retryable());
+        assert!(!RepoFailure::Git(String::new()).is_retryable());
+    }
+
+    #[test]
+    fn a_refusal_carries_its_gate_remedies() {
+        let failure = RepoFailure::Refused {
+            gates: vec![Gate::FreezeLost, Gate::Unstable, Gate::FreezeLost],
+            changed_paths: Vec::new(),
+        };
+        assert_eq!(
+            failure.remedies(),
+            vec![Gate::FreezeLost.remedy(), Gate::Unstable.remedy()]
+        );
+        assert!(RepoFailure::Repository(String::new()).remedies().is_empty());
+    }
+
+    #[test]
+    fn an_exhausted_budget_is_a_typed_repo_failure() {
+        let Some(fixture) = fixture(&[("a.txt", b"a\n")]) else {
+            return;
+        };
+        let (reader, _state) = ImageReader::open(&fixture.image).unwrap();
+        let mut budget = Budget::new(1);
+        let failure = snapshot_repo(
+            &reader,
+            &fixture.record,
+            &[&fixture.mapping],
+            &fixture.image,
+            &settings(),
+            &options(),
+            &mut budget,
+        )
+        .expect_err("one byte cannot cover the tree");
+        assert!(
+            matches!(failure, RepoFailure::BudgetExceeded(_)),
+            "{failure:?}"
+        );
+        assert!(!failure.is_retryable());
+    }
+
+    #[test]
     fn a_before_publish_refusal_publishes_nothing() {
         let Some(fixture) = fixture(&[("a.txt", b"a\n")]) else {
             return;
@@ -904,10 +1084,16 @@ mod tests {
         options.before_publish = Some(Box::new(|| false));
         change_image(&fixture, &[("a.txt", b"a2\n")]);
         let report = snapshot(&fixture, &options);
-        let RepoOutcome::Failed(reason) = report.outcome else {
+        let RepoOutcome::Failed(failure) = report.outcome else {
             panic!("expected a refusal, got {:?}", report.outcome);
         };
-        assert!(reason.contains("before_publish"), "{reason}");
+        assert_eq!(
+            failure,
+            RepoFailure::Refused {
+                gates: vec![Gate::BeforePublish],
+                changed_paths: Vec::new(),
+            }
+        );
         assert_eq!(head(&fixture.repo), None, "no head is created");
         assert!(
             fixture
@@ -937,7 +1123,7 @@ mod tests {
                 .notes
                 .iter()
                 .any(|note| note.contains("published despite a failed gate")
-                    && note.contains("before_publish")),
+                    && note.contains("freeze lease")),
             "{:?}",
             report.notes
         );

@@ -95,11 +95,7 @@ impl Ext4ImageBuilder {
             }
             block_groups_number -= 1;
             if block_groups_number == 0 {
-                anyhow::bail!(
-                    "an image of {requested_blocks} blocks is too small for one block group, \
-                     which needs {metadata_blocks} blocks of metadata and \
-                     {MIN_GROUP_FREE_BLOCKS} free blocks"
-                );
+                return Err(crate::error::Error::NoSpace.into());
             }
         }
     }
