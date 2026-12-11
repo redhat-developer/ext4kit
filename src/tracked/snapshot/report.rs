@@ -6,14 +6,11 @@
 //! about. Paths in the JSON are raw repository paths, escaped only by the
 //! JSON encoder: the text note's terminal escaping and per-path reasons
 //! live in a separate `detail` field. It is written only after the run,
-//! from the same outcome the text report renders, so the two can never
+//! from the same report the text rendering uses, so the two can never
 //! disagree, and a write failure is the caller's warning rather than a
 //! failed snapshot.
 
-use super::{
-    Gate, PlannedChanges, RepoChanges, RepoFailure, RepoOutcome, RepoReport, SnapshotOutcome,
-};
-
+use super::{Gate, RepoChanges, RepoFailure, RepoOutcome, RepoReport, SnapshotReport};
 use crate::tracked::commit::{NoteCategory, NoteSummary};
 use crate::tracked::sidecar::Sidecar;
 use anyhow::{Context, Result, anyhow};
@@ -31,15 +28,13 @@ pub fn path_for(image: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Writes the report for `outcome` atomically: a uniquely named temporary
+/// Writes the report to `path` atomically: a uniquely named temporary
 /// file, flushed and synced, then renamed over the destination, like the
 /// sidecar. The temporary name carries the PID and random bits so two
 /// concurrent runs cannot truncate each other's payload, and it is removed
-/// when the write fails. Only a real run writes the file: a dry run must
-/// not touch the image's directory.
-pub fn write(image: &Path, sidecar: &Sidecar, outcome: &SnapshotOutcome) -> Result<PathBuf> {
-    let path = path_for(image);
-    let temp = temp_path(&path)?;
+/// when the write fails.
+pub fn write(path: &Path, image: &Path, sidecar: &Sidecar, report: &SnapshotReport) -> Result<()> {
+    let temp = temp_path(path)?;
     let written = (|| -> Result<()> {
         let mut file =
             fs::File::create(&temp).with_context(|| anyhow!("cannot create {}", temp.display()))?;
@@ -47,7 +42,7 @@ pub fn write(image: &Path, sidecar: &Sidecar, outcome: &SnapshotOutcome) -> Resu
         // whole document as one more String in memory.
         {
             let mut writer = BufWriter::new(&mut file);
-            serde_json::to_writer_pretty(&mut writer, &to_value(image, sidecar, outcome, false))?;
+            serde_json::to_writer_pretty(&mut writer, &to_value(image, sidecar, report))?;
             writer.write_all(b"\n")?;
             writer.flush()?;
         }
@@ -55,12 +50,12 @@ pub fn write(image: &Path, sidecar: &Sidecar, outcome: &SnapshotOutcome) -> Resu
         Ok(())
     })();
     if let Err(error) = written.and_then(|()| {
-        fs::rename(&temp, &path).with_context(|| anyhow!("cannot rename {}", temp.display()))
+        fs::rename(&temp, path).with_context(|| anyhow!("cannot rename {}", temp.display()))
     }) {
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    Ok(path)
+    Ok(())
 }
 
 /// A sibling temporary path unique to this process and call.
@@ -76,28 +71,23 @@ fn temp_path(path: &Path) -> Result<PathBuf> {
 
 /// The report as a JSON value, so a library caller can embed it without
 /// writing the file.
-pub fn to_value(
-    image: &Path,
-    sidecar: &Sidecar,
-    outcome: &SnapshotOutcome,
-    dry_run: bool,
-) -> Value {
+pub fn to_value(image: &Path, sidecar: &Sidecar, report: &SnapshotReport) -> Value {
     json!({
         "version": 1,
         "tool": format!("ext4kit {}", env!("CARGO_PKG_VERSION")),
         "image": image.display().to_string(),
-        "label": sidecar.label,
+        "label": report.label,
         "image_uuid": sidecar.image_uuid,
-        "dry_run": dry_run,
-        "elapsed_seconds": outcome.elapsed.as_secs_f64(),
-        "gates": gates(&outcome.gates),
-        "uuid_mismatch": outcome.uuid_mismatch.as_ref().map(|mismatch| json!({
+        "dry_run": false,
+        "elapsed_seconds": report.elapsed.as_secs_f64(),
+        "gates": gates(&report.gates),
+        "uuid_mismatch": report.uuid_mismatch.as_ref().map(|mismatch| json!({
             "expected": mismatch.expected,
             "found": mismatch.found,
         })),
-        "crash_recovered": outcome.crash_recovered,
-        "notes": outcome.notes,
-        "repos": outcome
+        "crash_recovered": report.crash_recovered,
+        "notes": report.notes,
+        "repos": report
             .repos
             .iter()
             .map(|report| repo(report, sidecar))
@@ -108,26 +98,25 @@ pub fn to_value(
 /// One repository's report, with the sidecar facts a wrapper needs to
 /// place the refs and the footer guidance.
 fn repo(report: &RepoReport, sidecar: &Sidecar) -> Value {
-    let label = &sidecar.label;
     let record = sidecar
         .repos
         .iter()
         .find(|record| record.root == report.root);
-    let (outcome, commit, reason, plan) = match &report.outcome {
-        RepoOutcome::Published(sha) => ("published", Some(sha.clone()), None, None),
-        RepoOutcome::NoChanges => ("no_changes", None, None, None),
-        RepoOutcome::Concurrent => ("concurrent", None, None, None),
-        RepoOutcome::Failed(reason) => ("failed", None, Some(failure_text(reason)), None),
-        RepoOutcome::Planned(changes) => ("planned", None, None, Some(planned(changes))),
+    let (outcome, commit, reason) = match &report.outcome {
+        RepoOutcome::Published(sha) => ("published", Some(sha.clone()), None),
+        RepoOutcome::NoChanges => ("no_changes", None, None),
+        RepoOutcome::Concurrent => ("concurrent", None, None),
+        RepoOutcome::Failed(reason) => ("failed", None, Some(failure_text(reason))),
     };
-    let mut value = json!({
+    let value = json!({
         "root": report.root,
         "outcome": outcome,
         "commit": commit,
         "reason": reason,
         "refs": {
-            "base": format!("refs/ext4kit/{label}/base"),
-            "head": format!("refs/ext4kit/{label}/head"),
+            "base": report.refs.base,
+            "head": report.refs.head,
+            "chain": report.refs.chain,
         },
         "unborn": report.unborn,
         "dirty_at_create": record.is_some_and(|record| record.dirty_at_create),
@@ -142,9 +131,6 @@ fn repo(report: &RepoReport, sidecar: &Sidecar) -> Value {
         "changes": changes(&report.changes),
         "details": details(&report.details),
     });
-    if let Some(plan) = plan {
-        value["plan"] = plan;
-    }
     value
 }
 
@@ -158,19 +144,6 @@ fn failure_text(failure: &RepoFailure) -> String {
         text.push_str(&remedies.join("; "));
     }
     text
-}
-
-/// The plan a dry run reported, in walk order.
-fn planned(changes: &PlannedChanges) -> Value {
-    json!({
-        "streamed": changes.streamed.len(),
-        "streamed_paths": changes.streamed,
-        "over_limit": changes.over_limit.len(),
-        "over_limit_paths": changes.over_limit,
-        "carried_forward": changes.carried_forward.len(),
-        "carried_forward_paths": changes.carried_forward,
-        "cleared": changes.cleared,
-    })
 }
 
 /// The paths a built commit added, modified and deleted.
@@ -252,6 +225,7 @@ fn slug(gate: Gate) -> &'static str {
 mod tests {
     use super::*;
     use crate::tracked::commit::{NoteEntry, NoteKind};
+    use crate::tracked::refs::TrackedRefs;
     use crate::tracked::snapshot::RepoPhases;
     use serde_json::Value;
     use std::time::Duration;
@@ -269,6 +243,55 @@ mod tests {
                     detail: None,
                 })
                 .collect(),
+        }
+    }
+
+    fn sidecar() -> Sidecar {
+        Sidecar {
+            tool: "ext4kit test".to_owned(),
+            created_unix: 0,
+            image_uuid: "00".to_owned(),
+            label: "out".to_owned(),
+            include_ignored: false,
+            mappings: Vec::new(),
+            repos: vec![crate::tracked::sidecar::RepoRecord {
+                root: "C:/src".to_owned(),
+                base_commit: "b".repeat(40),
+                dirty_at_create: true,
+            }],
+        }
+    }
+
+    fn report(outcome: RepoOutcome, details: NoteSummary) -> RepoReport {
+        RepoReport {
+            root: "C:/src".to_owned(),
+            refs: TrackedRefs::for_label("out"),
+            outcome,
+            notes: vec!["a note".to_owned()],
+            phases: RepoPhases::default(),
+            gates: vec![Gate::Unstable],
+            changed_paths: vec!["/src/a.txt".to_owned()],
+            changes: RepoChanges {
+                added: vec!["a.txt".to_owned()],
+                modified: Vec::new(),
+                deleted: vec!["old.txt".to_owned()],
+            },
+            details,
+            unborn: false,
+        }
+    }
+
+    fn snapshot_report(repos: Vec<RepoReport>) -> SnapshotReport {
+        SnapshotReport {
+            label: "out".to_owned(),
+            repos,
+            notes: Vec::new(),
+            gates: Vec::new(),
+            uuid_mismatch: None,
+            crash_recovered: false,
+            review: Vec::new(),
+            report_warning: None,
+            elapsed: Duration::from_millis(1500),
         }
     }
 
@@ -297,48 +320,18 @@ mod tests {
             unreadable_roots: Vec::new(),
             deleted_submodules: vec!["vendor/lib".to_owned()],
         };
-        let report = RepoReport {
-            root: "C:/src".to_owned(),
-            outcome: RepoOutcome::Published("a".repeat(40)),
-            notes: vec!["a note".to_owned()],
-            phases: RepoPhases::default(),
-            gates: vec![Gate::Unstable],
-            changed_paths: vec!["/src/a.txt".to_owned()],
-            changes: RepoChanges {
-                added: vec!["a.txt".to_owned()],
-                modified: Vec::new(),
-                deleted: vec!["old.txt".to_owned()],
-            },
-            details,
-            unborn: false,
-        };
-        let outcome = SnapshotOutcome {
-            repos: vec![report],
-            notes: Vec::new(),
-            gates: Vec::new(),
-            uuid_mismatch: None,
-            crash_recovered: false,
-            elapsed: Duration::from_millis(1500),
-        };
-        let sidecar = Sidecar {
-            tool: "ext4kit test".to_owned(),
-            created_unix: 0,
-            image_uuid: "00".to_owned(),
-            label: "out".to_owned(),
-            include_ignored: false,
-            mappings: Vec::new(),
-            repos: vec![crate::tracked::sidecar::RepoRecord {
-                root: "C:/src".to_owned(),
-                base_commit: "b".repeat(40),
-                dirty_at_create: true,
-            }],
-        };
-        let value = to_value(Path::new("C:/tmp/out.img"), &sidecar, &outcome, false);
+        let report = report(RepoOutcome::Published("a".repeat(40)), details);
+        let outcome = snapshot_report(vec![report]);
+        let sidecar = sidecar();
+        let value = to_value(Path::new("C:/tmp/out.img"), &sidecar, &outcome);
         let repo = &value["repos"][0];
         assert_eq!(repo["outcome"], "published");
         assert_eq!(repo["commit"], "a".repeat(40));
         assert_eq!(repo["unborn"], false);
         assert_eq!(repo["dirty_at_create"], true);
+        assert_eq!(repo["refs"]["base"], "refs/ext4kit/out/base");
+        assert_eq!(repo["refs"]["head"], "refs/ext4kit/out/head");
+        assert_eq!(repo["refs"]["chain"], "refs/ext4kit/out/");
         assert_eq!(repo["gates"][0]["gate"], "unstable");
         assert_eq!(repo["gates"][0]["remedy"], Gate::Unstable.remedy());
         assert_eq!(repo["changes"]["included"], 1);
@@ -403,47 +396,18 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_run_report_carries_the_plan_not_a_change_list() {
-        let report = RepoReport {
-            root: "C:/src".to_owned(),
-            outcome: RepoOutcome::Planned(PlannedChanges {
-                streamed: vec!["a.txt".to_owned(), "b.txt".to_owned()],
-                over_limit: vec!["huge.bin".to_owned()],
-                carried_forward: Vec::new(),
-                cleared: vec!["sub".to_owned()],
-            }),
-            notes: Vec::new(),
-            phases: RepoPhases::default(),
-            gates: Vec::new(),
-            changed_paths: Vec::new(),
-            changes: RepoChanges::default(),
-            details: NoteSummary::default(),
-            unborn: false,
-        };
-        let outcome = SnapshotOutcome {
-            repos: vec![report],
-            notes: Vec::new(),
-            gates: Vec::new(),
-            uuid_mismatch: None,
-            crash_recovered: false,
-            elapsed: Duration::ZERO,
-        };
-        let sidecar = Sidecar {
-            tool: "ext4kit test".to_owned(),
-            created_unix: 0,
-            image_uuid: "00".to_owned(),
-            label: "out".to_owned(),
-            include_ignored: false,
-            mappings: Vec::new(),
-            repos: Vec::new(),
-        };
-        let value = to_value(Path::new("out.img"), &sidecar, &outcome, true);
-        assert_eq!(value["dry_run"], true);
+    fn a_no_changes_report_has_no_commit_and_no_changes() {
+        let mut report = report(RepoOutcome::NoChanges, NoteSummary::default());
+        report.changes = RepoChanges::default();
+        let value = to_value(
+            Path::new("out.img"),
+            &sidecar(),
+            &snapshot_report(vec![report]),
+        );
         let repo = &value["repos"][0];
-        assert_eq!(repo["outcome"], "planned");
+        assert_eq!(repo["outcome"], "no_changes");
+        assert_eq!(repo["commit"], Value::Null);
         assert_eq!(repo["changes"]["included"], 0);
-        assert_eq!(repo["plan"]["streamed"], 2);
-        assert_eq!(repo["plan"]["over_limit_paths"][0], "huge.bin");
-        assert_eq!(repo["plan"]["cleared"][0], "sub");
+        assert_eq!(repo["changes"]["deleted"], 0);
     }
 }

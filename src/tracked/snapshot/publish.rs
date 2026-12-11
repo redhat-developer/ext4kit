@@ -17,7 +17,7 @@
 //! the ref, and [`RepoOutcome::Concurrent`] reports exactly that case.
 
 use super::{
-    RepoSettings, SnapshotOptions,
+    RepoSettings, RunOptions,
     gate::{self, Gate},
 };
 use crate::ext4::reader::ImageReader;
@@ -25,6 +25,7 @@ use crate::host::git::Repo;
 use crate::tracked::{
     Mapping,
     commit::{self, BaseOptions, Budget, BudgetExceeded, CommitRequest, NoteSummary},
+    refs::TrackedRefs,
     scan::EntryKind,
     sidecar::RepoRecord,
 };
@@ -45,8 +46,6 @@ pub enum RepoOutcome {
     NoChanges,
     /// Another run moved `head` while this one was building.
     Concurrent,
-    /// A dry run planned this commit without writing it.
-    Planned(PlannedChanges),
     /// The snapshot was refused or could not be built.
     Failed(RepoFailure),
 }
@@ -209,17 +208,18 @@ pub struct RepoChanges {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoReport {
     pub root: String,
+    /// The full ref names of this image's chain in that repository.
+    pub refs: TrackedRefs,
     pub outcome: RepoOutcome,
     pub notes: Vec<String>,
     pub phases: RepoPhases,
     /// The gates that fired for this repository. The up-front gates are
-    /// known before the walk and live in `SnapshotOutcome::gates`; these
+    /// known before the walk and live in [`SnapshotReport::gates`]; these
     /// are the ones that fired after the commit was built.
     pub gates: Vec<Gate>,
     /// Image paths the stability check found changed.
     pub changed_paths: Vec<String>,
-    /// The paths the built commit adds, modifies and deletes. Empty for a
-    /// dry run (its plan is in [`RepoOutcome::Planned`]) and for an
+    /// The paths the built commit adds, modifies and deletes. Empty for an
     /// unchanged tree.
     pub changes: RepoChanges,
     /// The structured categories behind `notes`, for the JSON report.
@@ -227,21 +227,6 @@ pub struct RepoReport {
     /// The label's base commit has no parent, so the repository had no
     /// commits at create and `cherry-pick` has no HEAD to apply onto.
     pub unborn: bool,
-}
-
-/// The label's head ref, the tip of the snapshot chain.
-fn head_ref(label: &str) -> String {
-    format!("refs/ext4kit/{label}/head")
-}
-
-/// The label's base ref, the create-time commit the chain starts from.
-fn base_ref(label: &str) -> String {
-    format!("refs/ext4kit/{label}/base")
-}
-
-/// The namespace of the per-run scratch refs.
-fn pending_prefix(label: &str) -> String {
-    format!("refs/ext4kit/{label}/pending/")
 }
 
 /// Deletes a scratch ref when it goes out of scope, so every error path
@@ -282,7 +267,7 @@ impl Drop for ScratchRef<'_> {
 /// `record` names the repository and the base commit create wrote;
 /// `mappings` are the sidecar mappings that live in this repository;
 /// `settings` are the sidecar facts every commit of this image shares (the
-/// label, the create-time `include_ignored`, and any run note such as a
+/// chain, the create-time `include_ignored`, and any run note such as a
 /// UUID mismatch). `budget` is the run's byte budget, shared across every
 /// repository so a multi-repo run stays under one cap.
 ///
@@ -290,45 +275,40 @@ impl Drop for ScratchRef<'_> {
 /// byte budget. A refused gate is *not* an error; it is
 /// [`RepoOutcome::Failed`] with [`RepoFailure::Refused`], so the caller can
 /// still report the other repositories that did publish.
-pub fn snapshot_repo(
+pub(crate) fn snapshot_repo(
     reader: &ImageReader,
     record: &RepoRecord,
     mappings: &[&Mapping],
     image: &Path,
     settings: &RepoSettings<'_>,
-    options: &SnapshotOptions,
+    options: &RunOptions,
     budget: &mut Budget,
 ) -> Result<RepoReport, RepoFailure> {
     let repo = Repo::at(record.root.as_str());
+    let refs = settings.refs.clone();
     let mut notes = Vec::new();
     let root = record.root.clone();
 
     // A killed run can leave its scratch ref behind; the next run owns
-    // every pending ref of the label. A dry run changes nothing, so it
-    // leaves even a stale one in place.
-    if !options.dry_run {
-        let stale = repo
-            .refs_with_prefix(&pending_prefix(settings.label))
-            .map_err(git_failure)?;
-        repo.delete_refs(&stale).map_err(git_failure)?;
-    }
+    // every pending ref of the label.
+    let stale = repo
+        .refs_with_prefix(&refs.pending_prefix())
+        .map_err(git_failure)?;
+    repo.delete_refs(&stale).map_err(git_failure)?;
 
-    let head = head_ref(settings.label);
-    let base = base_ref(settings.label);
+    let head = refs.head.clone();
+    let base = refs.base.clone();
     let head_at_start = repo.rev_parse_optional(&head).map_err(git_failure)?;
     // The base is both the counter's start and the eol anchor, so it is
     // restored whenever the object survives, even when `head` exists:
-    // a user may delete the ref while keeping the object. A dry run must
-    // not restore it, so it resolves the sidecar's SHA read-only.
+    // a user may delete the ref while keeping the object.
     let base_sha = match repo.rev_parse_optional(&base).map_err(git_failure)? {
         Some(sha) => sha,
-        None if options.dry_run => base_from_sidecar(&repo, record).map_err(repository_failure)?,
         None => restore_base(&repo, &base, record).map_err(repository_failure)?,
     };
     let parent = head_at_start.clone().unwrap_or_else(|| base_sha.clone());
     // `base^` is the fixed eol tree, and its absence is also how the
-    // footer knows the repository had no commits at create. Resolved
-    // read-only here so a dry run can report it too.
+    // footer knows the repository had no commits at create.
     let eol_reference = repo
         .rev_parse_optional(&format!("{base_sha}^"))
         .map_err(git_failure)?;
@@ -341,6 +321,7 @@ pub fn snapshot_repo(
                   changes: RepoChanges,
                   details: NoteSummary| RepoReport {
         root: root.clone(),
+        refs: refs.clone(),
         outcome,
         notes,
         phases,
@@ -358,27 +339,6 @@ pub fn snapshot_repo(
         unix_time: options.unix_time,
     };
 
-    if options.dry_run {
-        let plan = commit::plan_repo_commit(reader, &repo, mappings, &base_options, Some(&parent))
-            .map_err(build_failure)?;
-        let changes = planned_changes(mappings, &plan.planned, options.max_blob_bytes);
-        let (planning_notes, scan, details) = plan.into_notes();
-        notes.extend(planning_notes);
-        return Ok(report(
-            RepoOutcome::Planned(changes),
-            notes,
-            RepoPhases {
-                scan,
-                stream: Duration::ZERO,
-                publish: Duration::ZERO,
-            },
-            Vec::new(),
-            Vec::new(),
-            RepoChanges::default(),
-            details,
-        ));
-    }
-
     let number = repo
         .rev_list_count(&format!("{base_sha}..{parent}"))
         .map_err(git_failure)?
@@ -386,7 +346,7 @@ pub fn snapshot_repo(
 
     let reference = format!(
         "{}{}-{}",
-        pending_prefix(settings.label),
+        refs.pending_prefix(),
         std::process::id(),
         random_hex().map_err(|error| RepoFailure::Build(format!("{error:#}")))?
     );
@@ -470,7 +430,7 @@ pub fn snapshot_repo(
 
     let mut fired = gate::state_gates(&state, options.crash_recovery_ok);
     if let Some(before_publish) = &options.before_publish
-        && !before_publish()
+        && !before_publish.allow()
     {
         fired.push(Gate::BeforePublish);
     }
@@ -553,6 +513,59 @@ pub fn snapshot_repo(
             }
         }
     }
+}
+
+/// What planning one repository produced.
+pub(crate) struct RepoPlanData {
+    pub changes: PlannedChanges,
+    pub notes: Vec<String>,
+    pub phases: RepoPhases,
+    pub unborn: bool,
+}
+
+/// Plans one repository's commit without writing a ref, an object or the
+/// sidecar. The read-only counterpart of [`snapshot_repo`], used by
+/// [`super::plan_snapshot`].
+pub(crate) fn plan_repo(
+    reader: &ImageReader,
+    record: &RepoRecord,
+    mappings: &[&Mapping],
+    settings: &RepoSettings<'_>,
+    max_blob_bytes: u64,
+) -> Result<RepoPlanData, RepoFailure> {
+    let repo = Repo::at(record.root.as_str());
+    let refs = &settings.refs;
+    let head_at_start = repo.rev_parse_optional(&refs.head).map_err(git_failure)?;
+    let base_sha = match repo.rev_parse_optional(&refs.base).map_err(git_failure)? {
+        Some(sha) => sha,
+        None => base_from_sidecar(&repo, record).map_err(repository_failure)?,
+    };
+    let parent = head_at_start.unwrap_or_else(|| base_sha.clone());
+    let unborn = repo
+        .rev_parse_optional(&format!("{base_sha}^"))
+        .map_err(git_failure)?
+        .is_none();
+    let base_options = BaseOptions {
+        label: settings.label.to_owned(),
+        include_ignored: settings.include_ignored,
+        max_blob_bytes,
+        max_total_bytes: u64::MAX,
+        unix_time: 0,
+    };
+    let plan = commit::plan_repo_commit(reader, &repo, mappings, &base_options, Some(&parent))
+        .map_err(build_failure)?;
+    let changes = planned_changes(mappings, &plan.planned, max_blob_bytes);
+    let (notes, scan, _details) = plan.into_notes();
+    Ok(RepoPlanData {
+        changes,
+        notes,
+        phases: RepoPhases {
+            scan,
+            stream: Duration::ZERO,
+            publish: Duration::ZERO,
+        },
+        unborn,
+    })
 }
 
 /// Summarizes the plan a dry run would stream, in walk order. The per-blob
@@ -665,6 +678,7 @@ mod tests {
     use crate::tracked::{MappingKind, normalize_host_path};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::Arc;
 
     /// Builds `files` under `/src` in an image called `name` inside
     /// `directory`.
@@ -726,29 +740,29 @@ mod tests {
         })
     }
 
-    fn options() -> SnapshotOptions {
-        SnapshotOptions {
+    fn options() -> RunOptions {
+        RunOptions {
             max_blob_bytes: 1 << 20,
             max_total_bytes: 1 << 20,
             unix_time: 1_700_000_000,
             allow_unstable: false,
-            ignore_uuid: false,
             crash_recovery_ok: false,
             before_publish: None,
             after_build: None,
-            dry_run: false,
         }
     }
 
     fn settings() -> RepoSettings<'static> {
+        static REFS: std::sync::OnceLock<TrackedRefs> = std::sync::OnceLock::new();
         RepoSettings {
             label: "out",
+            refs: REFS.get_or_init(|| TrackedRefs::for_label("out")),
             include_ignored: false,
             message_note: None,
         }
     }
 
-    fn snapshot(fixture: &Fixture, options: &SnapshotOptions) -> RepoReport {
+    fn snapshot(fixture: &Fixture, options: &RunOptions) -> RepoReport {
         let (reader, _state) = ImageReader::open(&fixture.image).unwrap();
         let mut budget = Budget::new(options.max_total_bytes);
         snapshot_repo(
@@ -851,28 +865,38 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_run_plans_without_writing_anything() {
+    fn a_plan_writes_nothing() {
         let Some(fixture) = fixture_without_base() else {
             return;
         };
         change_image(&fixture, &[("a.txt", b"a2\n")]);
         let refs_before = fixture.repo.refs_with_prefix("refs/ext4kit/").unwrap();
+        let (reader, _state) = ImageReader::open(&fixture.image).unwrap();
 
-        let mut options = options();
-        options.dry_run = true;
-        let report = snapshot(&fixture, &options);
-        let RepoOutcome::Planned(changes) = report.outcome else {
-            panic!("expected a plan, got {:?}", report.outcome);
-        };
-        assert_eq!(changes.streamed, vec!["a.txt".to_owned()]);
-        assert!(changes.over_limit.is_empty(), "{changes:?}");
-        assert!(changes.carried_forward.is_empty(), "{changes:?}");
-        assert!(changes.cleared.is_empty(), "a root mapping is implicit");
+        let plan = plan_repo(
+            &reader,
+            &fixture.record,
+            &[&fixture.mapping],
+            &settings(),
+            1 << 20,
+        )
+        .expect("the plan succeeds");
+        assert_eq!(plan.changes.streamed, vec!["a.txt".to_owned()]);
+        assert!(plan.changes.over_limit.is_empty(), "{:?}", plan.changes);
+        assert!(
+            plan.changes.carried_forward.is_empty(),
+            "{:?}",
+            plan.changes
+        );
+        assert!(
+            plan.changes.cleared.is_empty(),
+            "a root mapping is implicit"
+        );
 
         assert_eq!(
             fixture.repo.refs_with_prefix("refs/ext4kit/").unwrap(),
             refs_before,
-            "a dry run restores no base and leaves no scratch ref"
+            "a plan restores no base and leaves no scratch ref"
         );
         assert!(
             fixture
@@ -886,13 +910,16 @@ mod tests {
         // The per-blob limit is decided from the plan's own sizes, exactly
         // as the streaming half decides it, so the preview never lists a
         // file a real run would leave out.
-        options.max_blob_bytes = 1;
-        let report = snapshot(&fixture, &options);
-        let RepoOutcome::Planned(changes) = report.outcome else {
-            panic!("expected a plan, got {:?}", report.outcome);
-        };
-        assert!(changes.streamed.is_empty(), "{changes:?}");
-        assert_eq!(changes.over_limit, vec!["a.txt".to_owned()]);
+        let plan = plan_repo(
+            &reader,
+            &fixture.record,
+            &[&fixture.mapping],
+            &settings(),
+            1,
+        )
+        .expect("the plan succeeds");
+        assert!(plan.changes.streamed.is_empty(), "{:?}", plan.changes);
+        assert_eq!(plan.changes.over_limit, vec!["a.txt".to_owned()]);
     }
 
     #[test]
@@ -1081,7 +1108,7 @@ mod tests {
             return;
         };
         let mut options = options();
-        options.before_publish = Some(Box::new(|| false));
+        options.before_publish = Some(Arc::new(|| false));
         change_image(&fixture, &[("a.txt", b"a2\n")]);
         let report = snapshot(&fixture, &options);
         let RepoOutcome::Failed(failure) = report.outcome else {
@@ -1112,7 +1139,7 @@ mod tests {
         change_image(&fixture, &[("a.txt", b"a2\n")]);
         let mut options = options();
         options.allow_unstable = true;
-        options.before_publish = Some(Box::new(|| false));
+        options.before_publish = Some(Arc::new(|| false));
         let report = snapshot(&fixture, &options);
         let RepoOutcome::Published(sha) = report.outcome else {
             panic!("--allow-unstable must publish, got {:?}", report.outcome);
@@ -1150,7 +1177,7 @@ mod tests {
         let base = fixture.record.base_commit.clone();
         let moved_to = base.clone();
         let mut options = options();
-        options.after_build = Some(Box::new(move || {
+        options.after_build = Some(Arc::new(move || {
             let status = Command::new("git")
                 .arg("-C")
                 .arg(&repo.root)
